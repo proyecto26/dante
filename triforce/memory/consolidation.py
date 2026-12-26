@@ -463,7 +463,7 @@ class ConsolidationWorker:
             logger.info("compress_old_episodes: deferred — LLM unavailable")
             return {
                 "status": "deferred",
-                "reason": "requires DANTE_ROUTER=on with local compression model",
+                "reason": "no model answered (or DANTE_ROUTER=off), so nothing was compressed",
                 "weeks_compressed": 0,
                 "entries_compressed": 0,
                 # High-load-only weeks processed before the LLM became
@@ -605,7 +605,7 @@ class ConsolidationWorker:
             logger.info("consolidate_journal_tier: deferred — LLM unavailable")
             return {
                 "status": "deferred",
-                "reason": "requires DANTE_ROUTER=on with local summarization model",
+                "reason": "no model answered (or DANTE_ROUTER=off), so nothing was summarised",
                 "weeks_summarised": 0,
             }
 

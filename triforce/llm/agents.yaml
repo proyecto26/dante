@@ -1,4 +1,4 @@
-# Which model each agent runs on when DANTE_ROUTER=on.
+# Which model each agent runs on, unless DANTE_ROUTER=off.
 #
 #   model     — an id from models.yaml
 #   fallback  — optional id, used when the model's provider does not answer when

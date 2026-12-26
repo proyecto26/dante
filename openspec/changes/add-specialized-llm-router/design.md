@@ -174,6 +174,17 @@ Both ignored `agents.yaml` and stayed on Gemini. Now:
 - `reflective_session` has its own `reflective` row.
 - With `DANTE_ROUTER=off` both use `DREAMER_MODEL` and `JUDGE_MODEL`.
 
+## The router is on by default (issue #16)
+
+- With `DANTE_ROUTER` unset every agent uses `agents.yaml`. `off` gives back the
+  `*_MODEL` variables, which are ignored otherwise, also in an existing `.env`.
+- `litellm` stays an optional extra. Without it an agent starts on its fallback and
+  says so once; an agent without a fallback does not start.
+- Consolidation now runs without any setting. Before, it was deferred with the
+  router off. It sends journal text to its model: LM Studio, or Gemini when LM
+  Studio does not answer and there are credentials. Remove its `fallback` in
+  `agents.yaml` to keep that text local.
+
 ## Related Work in the Repo
 
 - **`autoresearch.md`** — the memory-system autoresearch loop's "weighted RRF" pattern is structurally identical to fallback-chain scoring here.

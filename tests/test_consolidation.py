@@ -17,7 +17,7 @@ from triforce.memory.schema import Execution, Judgment
 
 DEFERRED_COMPRESSION = {
     "status": "deferred",
-    "reason": "requires DANTE_ROUTER=on with local compression model",
+    "reason": "no model answered (or DANTE_ROUTER=off), so nothing was compressed",
     "weeks_compressed": 0,
     "entries_compressed": 0,
     "high_load_preserved": 0,
@@ -25,7 +25,7 @@ DEFERRED_COMPRESSION = {
 
 DEFERRED_JOURNAL_TIER = {
     "status": "deferred",
-    "reason": "requires DANTE_ROUTER=on with local summarization model",
+    "reason": "no model answered (or DANTE_ROUTER=off), so nothing was summarised",
     "weeks_summarised": 0,
 }
 
@@ -96,7 +96,7 @@ class TestDeferredWhenLLMUnavailable:
         assert not list((sandbox / "journal").glob("*-summary.md"))
 
     async def test_llm_summarize_is_none_without_router(self, monkeypatch):
-        # DANTE_ROUTER defaults to "off" — the real adapter must degrade to None.
+        # With the router off the real adapter must degrade to None.
         monkeypatch.setattr(Config, "DANTE_ROUTER", "off")
         assert consolidation._llm_summarize("anything") is None
 

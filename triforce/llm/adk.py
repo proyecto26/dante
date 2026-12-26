@@ -43,6 +43,10 @@ def have_litellm() -> bool:
     return importlib.util.find_spec("litellm") is not None
 
 
+#: Agents whose fallback was already announced: the Executor asks before each message.
+_told: set[str] = set()
+
+
 def agent_model(agent: str) -> tuple[Model, Any]:
     """The registry model the router picks for ``agent``, and its ADK form."""
     from triforce.llm.router import get_router
@@ -56,8 +60,10 @@ def agent_model(agent: str) -> tuple[Model, Any]:
         if row is None or not row.fallback or row.fallback == model.id:
             raise RuntimeError(f"agent {agent!r} runs on {model.id}, which needs "
                                f"litellm; {INSTALL_LITELLM}") from exc
-        logger.warning("litellm is missing, so agent %s uses its fallback %s; %s",
-                       agent, row.fallback, INSTALL_LITELLM)
+        if agent not in _told:
+            _told.add(agent)
+            logger.warning("litellm is missing, so agent %s uses its fallback %s; %s",
+                           agent, row.fallback, INSTALL_LITELLM)
         model = next(m for m, why in router.options(agent) if why == "fallback")
         router.record(agent, model, "fallback")
         return model, adk_model(model)
