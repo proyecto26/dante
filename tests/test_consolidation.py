@@ -17,7 +17,7 @@ from triforce.memory.schema import Execution, Judgment
 
 DEFERRED_COMPRESSION = {
     "status": "deferred",
-    "reason": "requires DANTE_ROUTER=on with local compression model",
+    "reason": "no model answered (or DANTE_ROUTER=off), so nothing was compressed",
     "weeks_compressed": 0,
     "entries_compressed": 0,
     "high_load_preserved": 0,
@@ -25,7 +25,7 @@ DEFERRED_COMPRESSION = {
 
 DEFERRED_JOURNAL_TIER = {
     "status": "deferred",
-    "reason": "requires DANTE_ROUTER=on with local summarization model",
+    "reason": "no model answered (or DANTE_ROUTER=off), so nothing was summarised",
     "weeks_summarised": 0,
 }
 
@@ -96,9 +96,44 @@ class TestDeferredWhenLLMUnavailable:
         assert not list((sandbox / "journal").glob("*-summary.md"))
 
     async def test_llm_summarize_is_none_without_router(self, monkeypatch):
-        # DANTE_ROUTER defaults to "off" — the real adapter must degrade to None.
+        # With the router off the real adapter must degrade to None.
         monkeypatch.setattr(Config, "DANTE_ROUTER", "off")
         assert consolidation._llm_summarize("anything") is None
+
+    @pytest.mark.parametrize("problem", ["cut", "refused"])
+    async def test_a_week_that_does_not_fit_stays_open_and_the_next_one_runs(
+            self, sandbox, monkeypatch, problem):
+        import httpx
+
+        from triforce.llm import router
+        from triforce.llm.providers.base import ProviderResponse
+        from triforce.llm.providers.lmstudio import LMStudioProvider
+
+        monkeypatch.setattr(Config, "DANTE_ROUTER", "on")
+        monkeypatch.setattr(router, "provider_serves", lambda model: True)
+        long_week, short_week = old_monday(1), old_monday(0)
+        write_entry(long_week)
+        write_entry(short_week)
+        asked = []
+
+        def generate(self, model, messages, tools=None, params=None):
+            too_long = long_week.isoformat() in messages[0]["content"]
+            asked.append(too_long)
+            if too_long and problem == "refused":
+                request = httpx.Request("POST", "http://x")
+                raise httpx.HTTPStatusError("400", request=request, response=httpx.Response(
+                    400, request=request, text="exceeds the available context size (4096 tokens)"))
+            return ProviderResponse(
+                text=FAKE_LEARNINGS, function_calls=[], provider="lmstudio", model_id=model,
+                raw={"finish_reason": "length" if too_long else "stop"})
+
+        monkeypatch.setattr(LMStudioProvider, "generate", generate)
+        worker = ConsolidationWorker()
+        for done in (1, 0):  # the second night only tries the long week again
+            assert (await worker.compress_old_episodes())["weeks_compressed"] == done
+            assert (await worker.consolidate_journal_tier())["weeks_summarised"] == done
+        assert asked == [True, False, True, False, True, True]
+        assert len(list((sandbox / "journal").glob("*-summary.md"))) == 1
 
 
 # ----------------------------------------------------------------------

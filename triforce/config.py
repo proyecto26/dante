@@ -53,9 +53,10 @@ class Config:
     )
 
     # --- LLM Router ---
-    # When "off", agents use the DREAMER_MODEL / JUDGE_MODEL / EXECUTOR_MODEL /
-    # ROOT_MODEL env vars. Any other value uses triforce/llm/agents.yaml.
-    DANTE_ROUTER: str = os.getenv("DANTE_ROUTER", "off")
+    # By default agents use triforce/llm/agents.yaml and ignore the *_MODEL env
+    # vars. When "off", they use DREAMER_MODEL / JUDGE_MODEL / EXECUTOR_MODEL /
+    # ROOT_MODEL instead.
+    DANTE_ROUTER: str = os.getenv("DANTE_ROUTER", "on")
 
     # --- Durable Awake escalation (opt-in) ---
     # When "off" (default) every Executor turn runs in-process via ADK — the
@@ -78,8 +79,7 @@ class Config:
     def model_for(cls, agent: str, fallback: str) -> Any:
         """What ADK's ``Agent(model=...)`` takes for this agent.
 
-        With ``DANTE_ROUTER=off`` (default) this is ``fallback``. Otherwise the
-        router picks from ``triforce/llm/agents.yaml`` and the choices made with
+        With ``DANTE_ROUTER=off`` this is ``fallback``. Otherwise the router picks from ``triforce/llm/agents.yaml`` and the choices made with
         ``/model``: a model name for Gemini, a ``LiteLlm`` for LM Studio. Errors
         in that table are raised, because guessing a model could send a local-only
         agent to the cloud.

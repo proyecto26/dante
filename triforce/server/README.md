@@ -135,8 +135,16 @@ has run. `DANTE_FORCE_SIMULATED=1` still wins.
 
 ## Changing a model: `/model`
 
-With `DANTE_ROUTER=on`, a chat message that starts with `/model` is answered by
-the server and never reaches an agent:
+Each agent uses the model in `triforce/llm/agents.yaml`: LM Studio, or Gemini when
+LM Studio does not answer, does not have the model, or the `lmstudio` extra is
+missing (`uv sync --extra server --extra temporal --extra lmstudio`; `uv sync`
+removes the extras you do not name). DANTE looks for LM Studio at
+`http://127.0.0.1:1234/v1`; set `LMSTUDIO_BASE_URL` if yours uses another port. `ROOT_MODEL`,
+`EXECUTOR_MODEL`, `JUDGE_MODEL` and `DREAMER_MODEL` are ignored. To use them, and
+turn `/model` off, set `DANTE_ROUTER=off`.
+
+A chat message that starts with `/model` is answered by the server and never
+reaches an agent:
 
 - `/model` lists every agent, its model, where that comes from, and whether its
   provider can serve it.
@@ -170,8 +178,8 @@ At connection time the server picks a responder (`triforce/server/executor.py`):
 
 - **Real path** — activates when `google-adk` is importable AND either Gemini
   credentials are configured (`GOOGLE_API_KEY` or `GEMINI_API_KEY` env/.env,
-  or `GOOGLE_GENAI_USE_VERTEXAI=true`) or `DANTE_ROUTER=on` put the Executor on
-  LM Studio (see `triforce/llm/agents.yaml`). The connection gets its own ADK
+  or `GOOGLE_GENAI_USE_VERTEXAI=true`) or the Executor is on LM Studio (see
+  `triforce/llm/agents.yaml`; needs the `lmstudio` extra). The connection gets its own ADK
   `InMemoryRunner` session driving `triforce.agents.executor.agent
   .executor_agent`, with SSE token streaming when the ADK version supports it.
   `server.hello` carries `simulated: false`.

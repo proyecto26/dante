@@ -174,6 +174,19 @@ Both ignored `agents.yaml` and stayed on Gemini. Now:
 - `reflective_session` has its own `reflective` row.
 - With `DANTE_ROUTER=off` both use `DREAMER_MODEL` and `JUDGE_MODEL`.
 
+## The router is on by default (issue #16)
+
+- With `DANTE_ROUTER` unset every agent uses `agents.yaml`. `off` gives back the
+  `*_MODEL` variables, which are ignored otherwise, also in an existing `.env`.
+- `litellm` stays an optional extra. Without it an ADK agent starts on its fallback
+  and says so once, whether or not LM Studio is running; one without a fallback does
+  not start. The dream cycle and consolidation call LM Studio without `litellm`.
+- Consolidation now runs without any setting. Before, its two model passes were
+  deferred with the router off. `TEMPORAL.md` says when journal text goes to Gemini
+  and how to prevent it.
+- Agents that ask for LM Studio at the same time wait for one check. The later ones
+  used to read "down" during the first check and went to Gemini.
+
 ## Related Work in the Repo
 
 - **`autoresearch.md`** — the memory-system autoresearch loop's "weighted RRF" pattern is structurally identical to fallback-chain scoring here.

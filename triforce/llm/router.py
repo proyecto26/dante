@@ -15,6 +15,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import threading
 from pathlib import Path
 from typing import Optional
 
@@ -158,10 +159,12 @@ class Router:
 
 # Module-level singleton for cheap access
 _ROUTER: Optional[Router] = None
+_ROUTER_LOCK = threading.Lock()
 
 
 def get_router() -> Router:
     global _ROUTER
-    if _ROUTER is None:
-        _ROUTER = Router()
-    return _ROUTER
+    with _ROUTER_LOCK:
+        if _ROUTER is None:
+            _ROUTER = Router()
+        return _ROUTER

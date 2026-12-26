@@ -1,9 +1,12 @@
-# Which model each agent runs on when DANTE_ROUTER=on.
+# Which model each agent runs on, unless DANTE_ROUTER=off.
 #
 #   model     — an id from models.yaml
 #   fallback  — optional id, used when the model's provider does not answer when
 #               the agent is built. Without one the agent stays on its model, so
 #               an agent with a local model and no fallback never uses the cloud.
+#
+# Keep every row: an agent without one runs on gemini-3.5-flash. A running process
+# reads this file once, so restart the server and the Temporal worker after a change.
 #
 # All agents share one local model so LM Studio keeps a single model loaded.
 

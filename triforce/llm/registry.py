@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import threading
 from pathlib import Path
 from typing import Optional
 
@@ -124,12 +125,15 @@ class Registry:
 
 # Module-level singleton for cheap access
 _REGISTRY: Optional[Registry] = None
+_REGISTRY_LOCK = threading.Lock()
 
 
 def get_registry() -> Registry:
     """Return the process-wide Registry, lazy-initialized."""
     global _REGISTRY
-    if _REGISTRY is None:
-        _REGISTRY = Registry()
-        _REGISTRY.load()
-    return _REGISTRY
+    with _REGISTRY_LOCK:  # the first use can come from two chats at once
+        if _REGISTRY is None:
+            registry = Registry()
+            registry.load()
+            _REGISTRY = registry
+        return _REGISTRY
