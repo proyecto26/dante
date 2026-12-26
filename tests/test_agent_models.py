@@ -220,12 +220,14 @@ def test_the_first_use_can_come_from_several_threads():
 import sys, threading
 sys.setswitchinterval(1e-6)
 from triforce.llm.providers import get_provider
+from triforce.llm.registry import get_registry
 from triforce.llm.router import get_router
 gate, got = threading.Barrier(8), []
 def use():
     gate.wait()
-    router = get_router()
-    got.append((id(router), len(router.agents), id(get_provider("lmstudio"))))
+    models = get_registry().all_models()  # first, because the router has its own lock
+    router, provider = get_router(), get_provider("lmstudio")
+    got.append((len(models), id(router), len(router.agents), id(provider), provider.name))
 threads = [threading.Thread(target=use) for _ in range(8)]
 [t.start() for t in threads]; [t.join() for t in threads]
 assert len(got) == 8 and len(set(got)) == 1, got
