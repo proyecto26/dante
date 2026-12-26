@@ -130,6 +130,14 @@ Daily at 03:00 UTC (configurable via `CONSOLIDATION_HOUR_UTC`). Runs the memory
 consolidation pipeline: FadeMem decay, episode compression, SSGM audit, and
 journal tier summarization.
 
+Compression (judgments older than 30 days) and the weekly summaries (whole daily
+entries) send journal text to the `consolidation` model of
+`triforce/llm/agents.yaml`. That is LM Studio. It is Gemini, when there are
+credentials, if LM Studio does not answer or does not have the model, or if a
+Gemini model was chosen with `/model`. To keep the journal on this machine, remove
+the `fallback` of that row, not the row, and restart the worker: both passes then
+wait until LM Studio is back. With `DANTE_ROUTER=off` they are always deferred.
+
 ## Configuration
 
 | Variable | Default | Description |

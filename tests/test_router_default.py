@@ -20,7 +20,7 @@ AGENTS = {"root": FLASH, "executor": FLASH, "judge_filter": FLASH, "judge_collab
 
 # A new process, because the setting is read and the agents are built on import.
 START = """
-import json, logging, sys, tempfile
+import asyncio, json, logging, sys, tempfile
 from pathlib import Path
 import dotenv
 dotenv.load_dotenv = lambda *a, **k: False   # not the developer's .env
@@ -43,9 +43,13 @@ from triforce.modes.reflective import reflective_session
 from triforce.server.executor import build_responder
 name = lambda agent: getattr(agent.model, "model", agent.model)
 responder, simulated = build_responder()
-if not simulated:
+reply = ""
+if simulated:
+    async def ask(): return "".join([part async for part in responder.stream("hi", asyncio.Event())])
+    reply = asyncio.run(ask())
+else:
     for _ in range(3): responder._resolve_model()   # as three messages do
-print(json.dumps({"warnings": warnings, "simulated": simulated, "models": {
+print(json.dumps({"warnings": warnings, "simulated": simulated, "reply": reply, "models": {
     "root": name(root_agent), "executor": name(executor_agent),
     "judge_filter": name(judge_filter), "judge_collaborator": name(judge_collaborator),
     "reflective": name(reflective_session), "dreamer": name(dreamer_agent)}}))
@@ -82,7 +86,8 @@ def _run(*args, url="http://127.0.0.1:9/v1", **env):
     root = str(Path(__file__).parent.parent)
     return subprocess.run(
         [sys.executable, "-c", START, *args], capture_output=True, text=True, timeout=120,
-        cwd=root, env={**base, "PYTHONPATH": root, "LMSTUDIO_BASE_URL": url, **env})
+        cwd=root, env={**base, "PYTHONPATH": root, "LMSTUDIO_BASE_URL": url,
+                        "DANTE_DEMO_TIME_SCALE": "0", **env})
 
 
 def _start(*args, **kw):
@@ -93,7 +98,8 @@ def _start(*args, **kw):
 
 def test_unset_every_agent_uses_the_table(lm_studio):
     importorskip("litellm")
-    assert set(_start(url=lm_studio)["models"].values()) == {LOCAL}
+    started = _start(url=lm_studio)
+    assert set(started["models"].values()) == {LOCAL} and not started["simulated"]
 
 
 def test_off_every_agent_uses_its_variable(lm_studio):
@@ -103,8 +109,11 @@ def test_off_every_agent_uses_its_variable(lm_studio):
                                  "judge_collaborator": "j", "reflective": "j", "dreamer": "d"}
 
 
-def test_without_litellm_every_agent_starts_on_its_fallback_and_says_so_once(lm_studio):
-    started = _start("no-litellm", url=lm_studio, GOOGLE_API_KEY="x")
+@pytest.mark.parametrize("lm_studio_is_up", [True, False])
+def test_without_litellm_every_agent_starts_on_its_fallback_and_says_so_once(
+        lm_studio, lm_studio_is_up):
+    url = lm_studio if lm_studio_is_up else "http://127.0.0.1:9/v1"
+    started = _start("no-litellm", url=url, GOOGLE_API_KEY="x")
     assert started["models"] == AGENTS and not started["simulated"]
     told = [w for w in started["warnings"] if "uv sync --extra lmstudio" in w]
     assert sorted(w.split("agent ")[1].split()[0] for w in told) == sorted(AGENTS)
@@ -118,4 +127,4 @@ def test_without_litellm_an_agent_without_a_fallback_does_not_start(lm_studio):
 
 def test_without_lm_studio_or_credentials_the_chat_is_the_demo():
     started = _start()
-    assert started["simulated"] and started["models"] == AGENTS
+    assert started["simulated"] and started["reply"] and started["models"] == AGENTS

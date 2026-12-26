@@ -44,7 +44,7 @@ def have_litellm() -> bool:
 
 
 #: Agents whose fallback was already announced: the Executor asks before each message.
-_told: set[str] = set()
+_told: dict[str, object] = {}
 
 
 def agent_model(agent: str) -> tuple[Model, Any]:
@@ -52,18 +52,27 @@ def agent_model(agent: str) -> tuple[Model, Any]:
     from triforce.llm.router import get_router
 
     router = get_router()
+    chosen, _ = router.options(agent)[0]
+    # Before asking LM Studio: without litellm its answer makes no difference.
+    if chosen.provider == "lmstudio" and not have_litellm():
+        return _without_litellm(router, agent, chosen)
     model = router.route(RouteRequest(agent=agent)).model
     try:
         return model, adk_model(model)
     except ImportError as exc:
-        row = router.models_for(agent)
-        if row is None or not row.fallback or row.fallback == model.id:
-            raise RuntimeError(f"agent {agent!r} runs on {model.id}, which needs "
-                               f"litellm; {INSTALL_LITELLM}") from exc
-        if agent not in _told:
-            _told.add(agent)
-            logger.warning("litellm is missing, so agent %s uses its fallback %s; %s",
-                           agent, row.fallback, INSTALL_LITELLM)
-        model = next(m for m, why in router.options(agent) if why == "fallback")
-        router.record(agent, model, "fallback")
-        return model, adk_model(model)
+        return _without_litellm(router, agent, model, exc)
+
+
+def _without_litellm(router: Any, agent: str, chosen: Model,
+                     cause: ImportError | None = None) -> tuple[Model, Any]:
+    fallback = next(((m, why) for m, why in router.options(agent) if m.provider != "lmstudio"), None)
+    if fallback is None:
+        raise RuntimeError(f"agent {agent!r} runs on {chosen.id}, which needs litellm; "
+                           f"{INSTALL_LITELLM}") from cause
+    model, why = fallback
+    mine = object()
+    if _told.setdefault(agent, mine) is mine:  # one step, so two threads cannot both tell
+        logger.warning("litellm is missing, so agent %s uses its fallback %s; %s",
+                       agent, model.id, INSTALL_LITELLM)
+    router.record(agent, model, why)
+    return model, adk_model(model)

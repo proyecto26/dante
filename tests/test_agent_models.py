@@ -2,6 +2,7 @@
 
 import json
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 import pytest
@@ -208,6 +209,39 @@ def test_the_chat_does_not_show_the_models_thoughts():
     event = type("E", (), {"content": types.Content(role="model", parts=[
         types.Part(text="The user wants a greeting.", thought=True), types.Part(text="Hello")])})
     assert RealExecutorResponder._event_text(event) == "Hello"
+
+
+def test_agents_that_ask_at_the_same_time_wait_for_the_same_check():
+    """The others used to read "down" while the first was still asking."""
+    from triforce.llm.providers.lmstudio import LMStudioProvider
+
+    asked = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            asked.append(self.path)
+            time.sleep(0.2)
+            reply = b'{"data": [{"id": "m"}]}'
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(reply)))
+            self.end_headers()
+            self.wfile.write(reply)
+
+        def log_message(self, *args):
+            pass
+
+    httpd = HTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    provider, results = LMStudioProvider(f"http://127.0.0.1:{httpd.server_port}/v1"), []
+    threads = [threading.Thread(target=lambda: results.append(provider.health(timeout_ms=5000)))
+               for _ in range(4)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    httpd.shutdown()
+    httpd.server_close()
+    assert results == [True] * 4 and len(asked) == 1
 
 
 # -- a real ADK agent on a fake OpenAI-compatible server -----------------------

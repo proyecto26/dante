@@ -178,12 +178,14 @@ Both ignored `agents.yaml` and stayed on Gemini. Now:
 
 - With `DANTE_ROUTER` unset every agent uses `agents.yaml`. `off` gives back the
   `*_MODEL` variables, which are ignored otherwise, also in an existing `.env`.
-- `litellm` stays an optional extra. Without it an agent starts on its fallback and
-  says so once; an agent without a fallback does not start.
-- Consolidation now runs without any setting. Before, it was deferred with the
-  router off. It sends journal text to its model: LM Studio, or Gemini when LM
-  Studio does not answer and there are credentials. Remove its `fallback` in
-  `agents.yaml` to keep that text local.
+- `litellm` stays an optional extra. Without it an ADK agent starts on its fallback
+  and says so once, whether or not LM Studio is running; one without a fallback does
+  not start. The dream cycle and consolidation call LM Studio without `litellm`.
+- Consolidation now runs without any setting. Before, its two model passes were
+  deferred with the router off. `TEMPORAL.md` says when journal text goes to Gemini
+  and how to prevent it.
+- Agents that ask for LM Studio at the same time wait for one check. The later ones
+  used to read "down" during the first check and went to Gemini.
 
 ## Related Work in the Repo
 
