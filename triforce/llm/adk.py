@@ -36,7 +36,8 @@ def adk_model(model: Model) -> Any:
     )
 
 
-INSTALL_LITELLM = "install the extra with `uv sync --extra lmstudio`"
+INSTALL_LITELLM = ("install the extra with `uv sync --extra lmstudio`, naming the other extras "
+                   "you use too")
 
 
 def have_litellm() -> bool:

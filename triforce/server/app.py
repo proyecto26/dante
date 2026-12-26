@@ -92,7 +92,7 @@ class Connection:
     single send lock; ``agent.state`` is pushed only on change.
     """
 
-    def __init__(self, ws: "WebSocket") -> None:
+    def __init__(self, ws: "WebSocket", responder: object, simulated: bool) -> None:
         self._ws = ws
         self._send_lock = asyncio.Lock()
         self._closed = False
@@ -105,7 +105,7 @@ class Connection:
         # other) and the real Executor's ADK session must never see
         # overlapping invocations. Later chat.sends queue behind this lock.
         self._exchange_lock = asyncio.Lock()
-        self._responder, self._simulated = build_responder()
+        self._responder, self._simulated = responder, simulated
 
     # -- socket plumbing ---------------------------------------------------
 
@@ -337,7 +337,10 @@ def create_app() -> "FastAPI":
             logger.warning("refused WebSocket from origin %r", origin)
             await ws.close(code=1008)
             return
-        await Connection(ws).run()
+        # The first one imports ADK and may ask LM Studio, which would stop the
+        # replies of every open connection.
+        responder, simulated = await asyncio.to_thread(build_responder)
+        await Connection(ws, responder, simulated).run()
 
     return fastapi_app
 

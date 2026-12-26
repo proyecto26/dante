@@ -100,6 +100,25 @@ class TestDeferredWhenLLMUnavailable:
         monkeypatch.setattr(Config, "DANTE_ROUTER", "off")
         assert consolidation._llm_summarize("anything") is None
 
+    @pytest.mark.parametrize("finish_reason,weeks", [("stop", 1), ("length", 0)])
+    async def test_a_reply_that_was_cut_does_not_finish_the_week(
+            self, sandbox, monkeypatch, finish_reason, weeks):
+        from triforce.llm import router
+        from triforce.llm.providers.base import ProviderResponse
+        from triforce.llm.providers.lmstudio import LMStudioProvider
+
+        monkeypatch.setattr(Config, "DANTE_ROUTER", "on")
+        monkeypatch.setattr(router, "provider_serves", lambda model: True)
+        monkeypatch.setattr(LMStudioProvider, "generate", lambda *a, **k: ProviderResponse(
+            text=FAKE_LEARNINGS, function_calls=[], raw={"finish_reason": finish_reason},
+            provider="lmstudio", model_id="m"))
+        write_entry(old_monday())
+
+        worker = ConsolidationWorker()
+        assert (await worker.compress_old_episodes())["weeks_compressed"] == weeks
+        assert (await worker.consolidate_journal_tier())["weeks_summarised"] == weeks
+        assert len(list((sandbox / "journal").glob("*-summary.md"))) == weeks
+
 
 # ----------------------------------------------------------------------
 # Pass 2 — compress_old_episodes

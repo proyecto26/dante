@@ -122,6 +122,14 @@ def _llm_summarize(prompt: str) -> str | None:
             [{"role": "user", "content": prompt}],
             params={"temperature": 0.2, "timeout_seconds": LLM_TIMEOUT_SECONDS},
         )
+        # The caller marks the week as done, so half a summary would stay for good.
+        if response.raw.get("finish_reason") == "length":
+            logger.warning(
+                "_llm_summarize: %s ran out of context before it finished; load it "
+                "with a larger context",
+                decision.model.id,
+            )
+            return None
         text = (response.text or "").strip()
         return text or None
     except Exception as exc:

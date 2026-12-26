@@ -125,6 +125,33 @@ def test_without_litellm_an_agent_without_a_fallback_does_not_start(lm_studio):
     assert "agent 'dreamer'" in done.stderr and "uv sync --extra lmstudio" in done.stderr
 
 
-def test_without_lm_studio_or_credentials_the_chat_is_the_demo():
-    started = _start()
+@pytest.mark.parametrize("env", [{}, {"GOOGLE_API_KEY": "your-api-key-here"}])
+def test_without_lm_studio_or_credentials_the_chat_is_the_demo(env):
+    """The second is what .env.example used to ship."""
+    started = _start(**env)
     assert started["simulated"] and started["reply"] and started["models"] == AGENTS
+
+
+def test_a_new_connection_does_not_stop_the_others(monkeypatch):
+    """Building the Executor imports ADK and asks LM Studio, so not on the event loop."""
+    import asyncio
+
+    importorskip("httpx")
+    client = importorskip("fastapi.testclient").TestClient
+    from triforce.server import app as server
+    from triforce.server.executor import DemoResponder
+
+    def build():
+        with pytest.raises(RuntimeError):
+            asyncio.get_running_loop()
+        return DemoResponder(), True
+
+    monkeypatch.setenv("DANTE_DEMO_TIME_SCALE", "0")
+    monkeypatch.setattr(server, "build_responder", build)
+    with client(server.create_app()) as c, c.websocket_connect("/ws") as ws:
+        assert ws.receive_json()["simulated"] is True
+        ws.send_json({"v": 1, "type": "chat.send", "id": "a", "text": "hi"})
+        seen = []
+        while not seen or seen[-1]["type"] != "chat.complete":
+            seen.append(ws.receive_json())
+    assert any(m["type"] == "chat.delta" and m["text"] for m in seen)
