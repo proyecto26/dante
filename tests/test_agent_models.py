@@ -211,6 +211,29 @@ def test_the_chat_does_not_show_the_models_thoughts():
     assert RealExecutorResponder._event_text(event) == "Hello"
 
 
+def test_the_first_use_can_come_from_several_threads():
+    """Two chats that connect at once: one used to get "Duplicate model id"."""
+    import subprocess
+    import sys
+
+    code = """
+import sys, threading
+sys.setswitchinterval(1e-6)
+from triforce.llm.providers import get_provider
+from triforce.llm.router import get_router
+gate, got = threading.Barrier(8), []
+def use():
+    gate.wait()
+    router = get_router()
+    got.append((id(router), len(router.agents), id(get_provider("lmstudio"))))
+threads = [threading.Thread(target=use) for _ in range(8)]
+[t.start() for t in threads]; [t.join() for t in threads]
+assert len(got) == 8 and len(set(got)) == 1, got
+"""
+    done = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=60)
+    assert done.returncode == 0, done.stderr[-1500:]
+
+
 def test_agents_that_ask_at_the_same_time_wait_for_the_same_check():
     """The others used to read "down" while the first was still asking."""
     from triforce.llm.providers.lmstudio import LMStudioProvider

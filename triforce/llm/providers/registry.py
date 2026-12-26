@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import threading
 from typing import Optional
 
 from triforce.llm.providers.base import Provider
@@ -11,6 +12,7 @@ logger = logging.getLogger(__name__)
 
 _PROVIDERS: dict[str, Provider] = {}
 _INITIALIZED = False
+_INIT_LOCK = threading.Lock()
 
 
 def register_provider(provider: Provider) -> None:
@@ -49,11 +51,13 @@ def _initialize_default_providers() -> None:
 
 def get_provider(name: str) -> Optional[Provider]:
     """Return the registered provider by name, or None if not available."""
-    _initialize_default_providers()
+    with _INIT_LOCK:
+        _initialize_default_providers()
     return _PROVIDERS.get(name)
 
 
 def all_providers() -> dict[str, Provider]:
     """Return all registered providers."""
-    _initialize_default_providers()
+    with _INIT_LOCK:
+        _initialize_default_providers()
     return dict(_PROVIDERS)
