@@ -51,7 +51,9 @@ def test_shipped_table_starts_every_agent_on_one_local_model():
     assert {row.model for row in table.values()} == {LOCAL}
     assert {a for a, row in table.items() if row.fallback == PRO} == {
         "dreamer", "judge_collaborator", "reflective"}
-    assert all(row.fallback in (FLASH, PRO) for row in table.values())
+    # Consolidation sends whole journal entries, so nothing sends them to the cloud.
+    assert {a for a, row in table.items() if row.fallback is None} == {"consolidation"}
+    assert all(row.fallback in (FLASH, PRO, None) for row in table.values())
 
 
 @pytest.mark.parametrize("text", [
@@ -72,7 +74,7 @@ def test_the_fallback_is_used_only_when_the_provider_is_down(up, agent):
     router = Router()
     assert _route(router, agent) == LOCAL
     up.discard("lmstudio")
-    assert _route(router, agent) == router.models_for(agent).fallback
+    assert _route(router, agent) == (router.models_for(agent).fallback or LOCAL)
 
 
 def test_an_agent_without_a_fallback_keeps_its_model(up, tmp_path):

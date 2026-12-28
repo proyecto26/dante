@@ -100,6 +100,26 @@ class TestDeferredWhenLLMUnavailable:
         monkeypatch.setattr(Config, "DANTE_ROUTER", "off")
         assert consolidation._llm_summarize("anything") is None
 
+    async def test_without_lm_studio_the_journal_does_not_go_to_gemini(
+            self, sandbox, monkeypatch):
+        from triforce.llm import providers, router
+
+        asked = []
+
+        class Provider:
+            def __init__(self, name):
+                self.name = name
+
+            def generate(self, *args, **kwargs):
+                asked.append(self.name)
+                raise ConnectionError("nobody answers")
+
+        monkeypatch.setattr(Config, "DANTE_ROUTER", "on")
+        monkeypatch.setattr(router, "provider_serves", lambda m: m.provider == "gemini")
+        monkeypatch.setattr(providers, "get_provider", Provider)
+        assert consolidation._llm_summarize("a day in the journal") is None
+        assert asked == ["lmstudio"]
+
     @pytest.mark.parametrize("problem", ["cut", "refused"])
     async def test_a_week_that_does_not_fit_stays_open_and_the_next_one_runs(
             self, sandbox, monkeypatch, problem):
