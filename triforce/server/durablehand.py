@@ -83,7 +83,7 @@ class ChatTaskConfig:
         self.judge = str(env.get("DANTE_CHAT_JUDGE", "")).strip().lower() != "off"
         self.memory = str(env.get("DANTE_CHAT_MEMORY", "")).strip().lower() != "off"
         folder = str(env.get("DANTE_CHAT_MEMORY_DIR", "")).strip()
-        self.memory_dir = Path(folder).expanduser() if folder else chat_memory.DEFAULT_DIR
+        self.memory_dir = Path(folder) if folder else chat_memory.DEFAULT_DIR
 
     def problem(self) -> str:
         if not self.model_id:

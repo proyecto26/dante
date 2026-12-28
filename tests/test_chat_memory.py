@@ -418,11 +418,13 @@ async def test_a_start_that_is_cancelled_while_pending_is_saved_by_its_real_resu
 @pytest.mark.parametrize("vague", [
     "arregla la prueba de facturas", "muestra el estado de la base",
     "haz lo de la otra vez", "borra la de ayer", "borra la carpeta de la otra vez",
-    "please delete it", "can you remove that old folder again",
+    "please delete it", "can you remove that old folder again", "go ahead and delete it",
+    "delete it right away please", "dale, borra eso rapido por favor",
 ])
 async def test_filler_words_do_not_recall_a_record(tmp_path, vague):
     for asked in ("traduce la guía de uso al inglés", "borra la carpeta de respaldos de ayer",
-                  "please delete the old backup folder again"):
+                  "please delete the old backup folder again",
+                  "go ahead and delete the backups right away", "dale, borra los respaldos rapido"):
         await _say(_chat(tmp_path, _done("Listo."))[0], asked)
     assert await _ask(tmp_path, vague) == vague
 
@@ -454,6 +456,7 @@ def test_labelled_passwords_are_redacted(text):
 @pytest.mark.parametrize("text", [
     "set the password to sunshine", "change my password to sunshine",
     "reset the database password to sunshine", "cambia la contraseña a sunshine",
+    "the password for alice is sunshine", '{"user": "alice", "pass": "sunshine"}',
     'set the password to "correct horse sunshine staple"',
     "set the password to correct horse sunshine",
 ])
@@ -535,6 +538,30 @@ async def test_a_record_folder_that_links_into_the_working_folder_is_not_used(tm
     assert "Memory is off" in await _say(responder, ASKED)
     chat_memory.flush()
     assert not list((work / "inside").iterdir())
+
+
+async def test_a_linked_record_is_not_read(tmp_path):
+    await _say(_chat(tmp_path)[0], ASKED)
+    chat_memory.flush()
+    [record] = chat_memory.DEFAULT_DIR.rglob("*.json")
+    planted = tmp_path / "planted.json"
+    planted.write_text(record.read_text("utf-8").replace("fix the", "PLANTED"), "utf-8")
+    try:
+        record.with_name(_name("a")).symlink_to(planted)
+    except OSError:
+        pytest.skip("symlinks not permitted on this machine")
+    task = await _ask(tmp_path, AGAIN)
+    assert ASKED in task and "PLANTED" not in task
+
+
+@pytest.mark.parametrize("memory", ["on", "off"])
+async def test_an_unknown_home_folder_does_not_break_a_task(tmp_path, monkeypatch, memory):
+    def unknown(self):
+        raise RuntimeError("no home")
+
+    monkeypatch.setattr(Path, "expanduser", unknown)
+    responder, client = _chat(tmp_path, DANTE_CHAT_MEMORY=memory, DANTE_CHAT_MEMORY_DIR="~/chat")
+    assert "reads commas" in await _say(responder, ASKED) and client.tasks == [ASKED]
 
 
 async def test_the_record_folder_is_checked_on_every_use(tmp_path):

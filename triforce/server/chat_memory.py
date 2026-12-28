@@ -34,18 +34,18 @@ MAX_RECALLED = 3
 MIN_SHARED_WORDS = 2
 # Words too common in requests to say two tasks are related, unaccented.
 _FILLER = _STOPWORDS | frozenset("""
-again all also can check change code continue could create delete directory do does done
-don dont file files fix folder folders get help here if keep last let lets like make need
-new next now ok old one ones open other out please previous project read remove run same
+again ahead all also away can check change code continue could create delete directory do does done
+don dont file files fix folder folders get go help here if keep last let lets like make need
+new next now ok old one ones open other out please previous project quick quickly read remove right run same
 set show start stop stuff then there thing things time today try up update use want write
 yes yesterday
 abre actualiza agrega ahi ahora al algo alli anade antes anterior aqui archivo archivos
 arregla arreglar ayer borra borrar cambia carpeta carpetas codigo como con continua corre
-corrige cosa cosas crea cual cuando de del despues donde ejecuta el elimina eliminar en
+corrige cosa cosas crea cual cuando dale de del despues donde ejecuta el elimina eliminar en
 entre era es esa esas escribe ese eso esos esta estar estas este esto estos favor fue haces
 hacer haz hagas hoy la las le lee les lo los luego manana mas me menos mi mis misma mismo
 muestra muy nada necesito ni no nos nueva nuevo para pero por proyecto puedes que quien
-quiero revisa se ser si sigue sin sobre son su sus tambien te toda todas todo todos tu tus
+quiero rapido revisa se ser si sigue sin sobre son su sus tambien te toda todas todo todos tu tus
 ultima ultimo un una unas unos vez vieja viejo ya
 """.split())
 MAX_BLOCK_CHARS = 2500
@@ -80,13 +80,14 @@ class InsideWorkdir(Exception):
 
 # Names whose value may be several words.
 _PASS_NAME = (r"(?:password|passwd|passphrase|pwd|contrase(?:ñ|n)a|(?<=_)pass(?![a-z])|"
-              r"\bpass(?==))")
+              r"\bpass(?==|\"\s{0,5}:))")
 _SECRET_NAME = (rf"(?:{_PASS_NAME}|secret|token|api[ _\-]?key|access[ _\-]?key|"
                 r"account[ _\-]?key|credential|clave)")
 # Every repeat is bounded: redaction reads unclipped text and must stay linear.
 _TAIL = r"[\w\-]{0,40}"  # the rest of a name
 # What can sit between a name and its value, Markdown and table marks included.
-_SEP = (_TAIL + r"[\"'`*]{0,6}(?:\s{0,20}(?:[-=]>|[:=|])|\s{1,20}(?:is|es)\b\s{0,20}:?)"
+_SEP = (_TAIL + r"(?:\s{1,5}(?:for|de|para)\s{1,5}[^\s:=]{1,40}(?=\s))?"
+        r"[\"'`*]{0,6}(?:\s{0,20}(?:[-=]>|[:=|])|\s{1,20}(?:is|es)\b\s{0,20}:?)"
         r"(?:[*_]{1,3}(?=\s))?\s{0,20}")
 _VALUE = r"(?:\"[^\"\n]*\"|'[^'\n]*'|`[^`\n]*`|[^\s,;]+)"
 
@@ -154,13 +155,14 @@ def _words(text: str) -> list[str]:
 
 def _record_files(folder: Path) -> list[Path]:
     """This module's own files, oldest first: their names start with the time."""
-    return sorted(p for p in folder.glob("*.json") if _RECORD_NAME.fullmatch(p.name))
+    return sorted(p for p in folder.glob("*.json")
+                  if _RECORD_NAME.fullmatch(p.name) and not p.is_symlink())
 
 
 def _folder(root: Path, workdir: str) -> Path:
     """Where the records of ``workdir`` are, checked on every use: a link can change."""
     work = os.path.normcase(os.path.realpath(workdir))
-    folder = Path(root) / hashlib.sha256(work.encode("utf-8", "surrogatepass")).hexdigest()[:16]
+    folder = Path(root).expanduser() / hashlib.sha256(work.encode("utf-8", "surrogatepass")).hexdigest()[:16]
     try:
         inside = os.path.commonpath([os.path.normcase(os.path.realpath(folder)), work]) == work
     except ValueError:  # different drives
