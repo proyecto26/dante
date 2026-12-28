@@ -133,8 +133,8 @@ journal tier summarization.
 Compression (judgments and execution outcomes older than 30 days) and the weekly
 summaries (whole daily entries) send journal text to the `consolidation` model of
 `triforce/llm/agents.yaml`. That is LM Studio, at the address in
-`LMSTUDIO_BASE_URL`. The row has no `fallback`, so the journal does not go to the
-cloud: when LM Studio does not answer, both passes wait for the next night. With
+`LMSTUDIO_BASE_URL`, and never a cloud model, even if the row names one as
+`fallback`. When LM Studio does not answer, both passes wait for the next night. With
 `DANTE_ROUTER=off` they are always deferred.
 A week that does not fit in the loaded context is logged and tried again the next night.
 

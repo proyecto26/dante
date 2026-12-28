@@ -30,5 +30,5 @@ agents:
     model: lms-qwen3.8-27b
     fallback: gemini-3.1-pro-preview
   consolidation:
-    # No fallback: its prompts are whole journal entries, and they stay on this machine.
+    # Its prompts are whole journal entries, so it never uses a cloud model.
     model: lms-qwen3.8-27b

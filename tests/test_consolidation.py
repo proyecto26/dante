@@ -100,8 +100,13 @@ class TestDeferredWhenLLMUnavailable:
         monkeypatch.setattr(Config, "DANTE_ROUTER", "off")
         assert consolidation._llm_summarize("anything") is None
 
+    @pytest.mark.parametrize("table, asks", [
+        ("{consolidation: {model: lms-qwen3.8-27b}}", ["lmstudio"]),
+        ("{consolidation: {model: lms-qwen3.8-27b, fallback: gemini-3.5-flash}}", ["lmstudio"]),
+        ("{root: {model: lms-qwen3.8-27b}}", []),  # its row was deleted
+    ])
     async def test_without_lm_studio_the_journal_does_not_go_to_gemini(
-            self, sandbox, monkeypatch):
+            self, sandbox, monkeypatch, table, asks):
         from triforce.llm import providers, router
 
         asked = []
@@ -115,10 +120,12 @@ class TestDeferredWhenLLMUnavailable:
                 raise ConnectionError("nobody answers")
 
         monkeypatch.setattr(Config, "DANTE_ROUTER", "on")
+        (sandbox / "agents.yaml").write_text(f"agents: {table}", encoding="utf-8")
+        monkeypatch.setattr(router, "_ROUTER", router.Router(agents_path=sandbox / "agents.yaml"))
         monkeypatch.setattr(router, "provider_serves", lambda m: m.provider == "gemini")
         monkeypatch.setattr(providers, "get_provider", Provider)
         assert consolidation._llm_summarize("a day in the journal") is None
-        assert asked == ["lmstudio"]
+        assert asked == asks
 
     @pytest.mark.parametrize("problem", ["cut", "refused"])
     async def test_a_week_that_does_not_fit_stays_open_and_the_next_one_runs(

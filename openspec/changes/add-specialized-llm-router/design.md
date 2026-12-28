@@ -182,8 +182,9 @@ Both ignored `agents.yaml` and stayed on Gemini. Now:
   and says so once, whether or not LM Studio is running; one without a fallback does
   not start. The dream cycle and consolidation call LM Studio without `litellm`.
 - Consolidation now runs without any setting. Before, its two model passes were
-  deferred with the router off. Its row has no fallback, because its prompts are
-  whole journal entries. When LM Studio is down both passes wait for the next night.
+  deferred with the router off. Its prompts are whole journal entries, so it asks for
+  a `local-only` model and its row has no fallback. When LM Studio is down both
+  passes wait for the next night.
 - Agents that ask for LM Studio at the same time wait for one check. The later ones
   used to read "down" during the first check and went to Gemini.
 

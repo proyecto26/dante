@@ -123,6 +123,7 @@ def _llm_summarize(prompt: str) -> str | None:
             RouteRequest(
                 agent="consolidation",
                 task_type="summarization",
+                privacy_class="local-only",  # whole journal entries
             )
         )
         provider = get_provider(decision.provider_name)
