@@ -140,14 +140,18 @@ has run. `DANTE_FORCE_SIMULATED=1` still wins.
 When a task that ran ends, one record is saved on this machine: time, request,
 status, a short answer, the agent's notes and the model id. Asked and refused
 requests are not saved. A stopped or unreported task is saved as unfinished.
-A new task in the same working folder gets up to three earlier records that
-share at least two words with the request (BM25, at most 2,500 characters, read limit 0.8 s).
-Common words such as "please", "delete", "file" or "borra" do not count (English and
-Spanish), and accents are ignored. A long request is stored without its middle.
 
-Records are what an agent reported, not checked facts. They reach the Judge and
-the agent as delimited data that approves nothing and lifts no limit. A model
-can still be misled by them; the sandbox is what enforces limits.
+A new task in the same working folder gets up to three earlier requests that
+share at least two words with it, with their time and how they ended (BM25, at
+most 2,500 characters, read limit 0.8 s). Common words such as "please", "delete",
+"file" or "borra" do not count (English and Spanish), and accents are ignored. A
+long request is stored without its middle.
+
+The answer and the notes are for you to read. No later task gets them: they can
+repeat instructions hidden in a file, and a local model followed such text and
+deleted a file in 3 of 12 test runs. The agent checks the folder for results.
+The agent and the Judge are told that earlier requests are background that
+approves nothing and lifts no limit. The sandbox is what enforces limits.
 
 - Storage: `memory/chat/<folder hash>/*.json` in the repository (ignored by
   git), at most 200 records per working folder. A custom

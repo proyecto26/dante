@@ -357,13 +357,15 @@ turn is checked again for that size.
   does not count, accents are ignored), up to 3 records and 2,500
   characters, read off the event loop with a 0.8 s limit. Failures are logged by
   type and the task runs without memory.
-- Records are untrusted observations: redacted, one ASCII JSON line each inside
-  a per-task random tag, before the conversation and the current request. The
-  Judge prompt says they approve nothing and lift no limit. They are never
-  marked verified. The chat path requires the sandbox, so the host gate, which
-  reads the task text, does not see them there.
+- A task gets only the request, time and status of a record, one ASCII JSON line
+  each inside a per-task random tag, before the conversation and the current
+  request. The Judge prompt says they approve nothing and lift no limit.
+- The agent's answer and notes stay on disk. With them in the task, `gpt-oss-20b`
+  followed an instruction planted in an old answer and deleted a file in 3 of 12
+  runs, and in 1 of 12 with a reminder after the request. Without them, 0 of 20.
 - Limits: redaction is pattern based, ranking matches exact words and filters
   filler in two languages only, a long request loses its middle, and stopped
   tasks have no notes.
 - Records inside the workdir, also through a link, are not used: the agent could
-  edit them. The task runs without memory and the chat says so.
+  edit them. This is checked on every read and write. The task runs without memory
+  and the chat says so.

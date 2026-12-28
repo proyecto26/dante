@@ -84,12 +84,6 @@ class ChatTaskConfig:
         self.memory = str(env.get("DANTE_CHAT_MEMORY", "")).strip().lower() != "off"
         folder = str(env.get("DANTE_CHAT_MEMORY_DIR", "")).strip()
         self.memory_dir = Path(folder).expanduser() if folder else chat_memory.DEFAULT_DIR
-        self.memory_note = ""
-        if self.memory and self.workdir and chat_memory.overlaps(self.memory_dir, self.workdir):
-            self.memory = False
-            self.memory_note = (f"Memory is off: the agent could edit the records in "
-                                f"{self.memory_dir}. Set DANTE_CHAT_MEMORY_DIR to a folder "
-                                "outside DANTE_CHAT_WORKDIR.\n")
 
     def problem(self) -> str:
         if not self.model_id:
@@ -154,7 +148,7 @@ class DurableHandResponder:
         self._earlier: list[tuple[str, str]] = []
         self._open = 0  # trailing exchanges whose task did not finish
         self._saved: dict[str, str] = {}  # record id -> request, written by this connection
-        self._memory_note = self._config.memory_note  # said once
+        self._told = False  # why memory is off, said once
         self._recalled = False  # the current task carries records
         self._recall = self._config.memory
 
@@ -179,15 +173,15 @@ class DurableHandResponder:
 
         cfg = self._config
         earlier, still_open = list(self._earlier), self._open
-        memory = ""
+        memory = note = ""
         if self._recall:
             # What already rides along as conversation is not repeated as memory.
             kept = max(CONTEXT_TURNS, still_open)
             carried = {asked for asked, _ in earlier[-kept:]}
             self._saved = dict([(i, asked) for i, asked in self._saved.items()
                                 if asked in carried][-kept:])
-            memory = await chat_memory.context_for(cfg.memory_dir, cfg.workdir, text,
-                                                   frozenset(self._saved))
+            memory, note = await chat_memory.context_for(cfg.memory_dir, cfg.workdir, text,
+                                                         frozenset(self._saved))
             yield ""  # the read must not use up the start's time in the stall watchdog
         # Recorded before it starts: a cancel or an error can end this at any await.
         self._earlier.append((text, STOPPED))
@@ -223,8 +217,9 @@ class DurableHandResponder:
         seen = 0
         finished = False
         try:
-            note, self._memory_note = self._memory_note, ""
-            yield f"Task started ({cfg.model_id}, sandboxed in {cfg.workdir}).\n{note}"
+            yield (f"Task started ({cfg.model_id}, sandboxed in {cfg.workdir}).\n"
+                   + ("" if self._told else note))
+            self._told = self._told or bool(note)
             while not result_task.done():
                 await asyncio.wait({result_task}, timeout=self._poll_s)
                 if cancel.is_set():
