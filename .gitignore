@@ -5,6 +5,7 @@ journal/*
 memory/model_pins.json
 knowledge/*
 !knowledge/.gitkeep
+/memory/chat/
 *.pyc
 __pycache__/
 node_modules/

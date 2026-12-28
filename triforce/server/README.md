@@ -90,6 +90,8 @@ Server environment:
 - `DANTE_CHAT_WORKDIR` — absolute folder the agent works in (required).
 - `DANTE_CHAT_MAX_TURNS` (default 30), `DANTE_CHAT_MAX_MINUTES` (default 20).
 - `DANTE_CHAT_JUDGE` — `off` skips the Judge's review (on by default).
+- `DANTE_CHAT_MEMORY` — `off` turns task memory off (on by default).
+- `DANTE_CHAT_MEMORY_DIR` — where task records are kept (default `memory/chat`).
 
 It needs a Temporal server and a worker on the same machine started with
 `DURABLEHAND_ENABLED=1`, `DURABLEHAND_SANDBOX=docker` and the same folder in
@@ -132,6 +134,34 @@ at a git repository or a copy. `chat.cancel` and a dropped connection cancel
 the task. Each message is a new task; the last three exchanges of the
 connection ride along as context, cut to 1,500 characters each once their task
 has run. `DANTE_FORCE_SIMULATED=1` still wins.
+
+### Memory between tasks
+
+When a task that ran ends, one record is saved on this machine: time, request,
+status, a short answer, the agent's notes and the model id. Asked and refused
+requests are not saved. A stopped or unreported task is saved as unfinished.
+A new task in the same working folder gets up to three earlier records that
+share at least two words with the request (BM25, at most 2,500 characters, read limit 0.8 s).
+Common words such as "please", "delete", "file" or "borra" do not count (English and
+Spanish), and accents are ignored. A long request is stored without its middle.
+
+Records are what an agent reported, not checked facts. They reach the Judge and
+the agent as delimited data that approves nothing and lifts no limit. A model
+can still be misled by them; the sandbox is what enforces limits.
+
+- Storage: `memory/chat/<folder hash>/*.json` in the repository (ignored by
+  git), at most 200 records per working folder. A custom
+  `DANTE_CHAT_MEMORY_DIR` is not ignored for you.
+- Delete: remove that folder, or one subfolder or file. Each file names its
+  working folder. `DANTE_CHAT_MEMORY=off` stops reading and writing.
+- Secrets: known key, token, password and private key shapes are replaced with
+  `[redacted]` before writing, often with the rest of a password's line. This is
+  pattern matching and can miss some, such as a password with no label.
+- The memory folder must be outside `DANTE_CHAT_WORKDIR`, or the agent could edit
+  its own records. Otherwise the chat says that memory is off. If the agent works
+  on this repository, set `DANTE_CHAT_MEMORY_DIR` to a folder somewhere else.
+- If a message and its records do not fit in the model's context, that connection
+  stops adding records.
 
 ## Changing a model: `/model`
 

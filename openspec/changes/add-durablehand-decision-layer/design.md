@@ -345,3 +345,25 @@ extra call counts towards token totals and the budget, but not turns. Without a
 reported count the new text keeps its upper bound, so the task may stop early.
 If a smaller instance answers than the one checked, its answer is dropped and the
 turn is checked again for that size.
+
+## 18. Memory between chat tasks
+
+- `triforce/server/chat_memory.py`: one JSON file per outcome, one folder per
+  working folder, so concurrent writers need no lock. Atomic writes come from
+  `okf`, ranking from the episodic BM25. No embedding model is loaded.
+- Saved: tasks that ran, including stopped and unknown ones. Not saved: `ask`,
+  `refused`, and results that ended before the first model call.
+- Recall: same folder, at least two shared words (English and Spanish filler
+  does not count, accents are ignored), up to 3 records and 2,500
+  characters, read off the event loop with a 0.8 s limit. Failures are logged by
+  type and the task runs without memory.
+- Records are untrusted observations: redacted, one ASCII JSON line each inside
+  a per-task random tag, before the conversation and the current request. The
+  Judge prompt says they approve nothing and lift no limit. They are never
+  marked verified. The chat path requires the sandbox, so the host gate, which
+  reads the task text, does not see them there.
+- Limits: redaction is pattern based, ranking matches exact words and filters
+  filler in two languages only, a long request loses its middle, and stopped
+  tasks have no notes.
+- A memory folder that holds the workdir, or is inside it, is not used: the agent
+  could edit its own records. The task runs without memory and the chat says so.
