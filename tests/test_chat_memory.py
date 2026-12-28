@@ -3,7 +3,9 @@
 import asyncio
 import json
 import logging
+import os
 import re
+import subprocess
 import threading
 import time
 from pathlib import Path
@@ -155,10 +157,12 @@ async def test_a_stopped_task_is_saved_as_unfinished(tmp_path, ending):
     cancel = asyncio.Event()
     stream = responder.stream(ASKED, cancel)
     if ending == "disconnect":
-        await anext(stream)
+        while not await anext(stream):  # empty chunks come first
+            pass
         await stream.aclose()
     elif ending == "cancel":
-        await anext(stream)
+        while not await anext(stream):  # empty chunks come first
+            pass
         cancel.set()
         assert [c async for c in stream] == []
     else:
@@ -332,10 +336,74 @@ async def test_a_connection_only_tracks_what_it_still_carries(tmp_path):
     for i in range(12):
         await _say(responder, f"request number {i}")
     assert len(responder._saved) <= 4
+    for _ in range(12):
+        await _say(responder, ASKED)
+    assert len(responder._saved) <= 4
 
 
-def test_the_read_limit_is_below_the_shortest_stall_watchdog():
-    assert chat_memory.RECALL_TIMEOUT_S < 1.0
+async def test_a_slow_read_and_a_slow_start_each_get_their_own_watchdog_time(tmp_path, monkeypatch):
+    release = threading.Event()
+    monkeypatch.setattr(chat_memory, "recall", lambda *a, **k: release.wait(5) and [])
+    responder, client = _chat(tmp_path)
+    connect = responder._client_factory
+
+    async def slow_connect():
+        await asyncio.sleep(0.5)
+        return await connect()
+
+    responder._client_factory = slow_connect
+    stream = responder.stream(ASKED, asyncio.Event())
+    try:
+        while not client.tasks:  # 1 s is the shortest watchdog, 0.8 + 0.5 is over it
+            await asyncio.wait_for(stream.__anext__(), 1.0)
+    finally:
+        release.set()
+        await stream.aclose()
+
+
+async def test_a_request_cancelled_while_reading_leaves_no_trace(tmp_path, monkeypatch):
+    reading, release = asyncio.Event(), threading.Event()
+    loop = asyncio.get_running_loop()
+
+    def slow(*args, **kwargs):
+        loop.call_soon_threadsafe(reading.set)
+        release.wait(5)
+        return []
+
+    monkeypatch.setattr(chat_memory, "recall", slow)
+    responder, client = _chat(tmp_path)
+    first = asyncio.ensure_future(_say(responder, "delete the payroll table"))
+    await reading.wait()
+    first.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await first
+    release.set()
+    await _say(responder, ASKED)
+    assert client.tasks == [ASKED]
+
+
+@pytest.mark.parametrize("code, saved", [("PERMISSION_DENIED", 0), ("UNAVAILABLE", 1), (None, 1)])
+async def test_a_start_that_is_cancelled_while_pending_is_saved_by_its_real_result(
+        tmp_path, code, saved):
+    from temporalio.service import RPCError, RPCStatusCode
+
+    responder, client = _chat(tmp_path)
+    pending = asyncio.Event()
+
+    async def start(*args, **kwargs):
+        pending.set()
+        await asyncio.sleep(0.05)
+        if code:
+            raise RPCError("no", getattr(RPCStatusCode, code), b"")
+        return client.handle
+
+    client.start_workflow = start
+    request = asyncio.ensure_future(_say(responder, ASKED))
+    await pending.wait()
+    request.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await request
+    assert [r["status"] for r in _records()] == ["stopped"] * saved
 
 
 @pytest.mark.parametrize("vague", [
@@ -365,7 +433,8 @@ async def test_accented_words_match_with_or_without_the_accent(tmp_path):
     "**Password**: `hunter2`", "| Password | hunter2 |", "the password is: hunter2",
     "DB_PASS=hunter2", "export SMTP_PASS='hunter2'", "contraseña: hunter2",
     "la contraseña es hunter2", "change the password to hunter2",
-    "password: correct horse hunter2 staple", "**Contraseña:** correct horse hunter2",
+    "password: correct horse hunter2 staple", "password=correct horse hunter2 staple",
+    'curl -u "alice:hello hunter2" https://x', "curl -u 'alice:hello hunter2' https://x", "**Contraseña:** correct horse hunter2",
 ])
 def test_labelled_passwords_are_redacted(text):
     clean = chat_memory.redact(text)
@@ -374,6 +443,15 @@ def test_labelled_passwords_are_redacted(text):
 
 
 @pytest.mark.parametrize("text", [
+    "set the password to sunshine", "change my password to sunshine",
+    "reset the database password to sunshine", "cambia la contraseña a sunshine",
+])
+def test_a_password_that_is_a_plain_word_is_redacted_after_a_verb(text):
+    assert "sunshine" not in chat_memory.redact(text)
+
+
+@pytest.mark.parametrize("text", [
+    "use password hashing in the login form", "reset the password page to its old layout",
     "PASS: 12 tests passed", "run mkdir -p src/billing", "add a password to the form",
     "the login page needs pytest -p no:cacheprovider",
 ])
@@ -408,8 +486,7 @@ def test_redaction_stays_fast_on_long_input(text):
 
 
 @pytest.mark.parametrize("memory, workdir", [
-    ("work/repo/memory", "work/repo"), ("records", "records/project"), ("same", "same"),
-    ("work/repo/x/../memory", "work/repo"),
+    ("work/repo/memory", "work/repo"), ("same", "same"), ("work/repo/x/../memory", "work/repo"),
 ])
 async def test_a_memory_folder_the_agent_could_edit_is_not_used(tmp_path, memory, workdir):
     root, folder = tmp_path / memory, tmp_path / workdir
@@ -425,9 +502,30 @@ async def test_a_memory_folder_the_agent_could_edit_is_not_used(tmp_path, memory
     assert len(client.tasks) == 2 and "earlier-tasks" not in "".join(client.tasks)
 
 
-async def test_a_sibling_folder_with_a_similar_name_is_fine(tmp_path):
-    (tmp_path / "repo").mkdir()
-    responder, _ = _chat(tmp_path / "repo", DANTE_CHAT_MEMORY_DIR=str(tmp_path / "repo-memory"))
+def _link(link, target):
+    """A directory link; Windows makes junctions without special rights."""
+    if os.name == "nt":
+        subprocess.run(["cmd", "/c", "mklink", "/J", str(link), str(target)], check=True,
+                       capture_output=True)
+    else:
+        link.symlink_to(target, target_is_directory=True)
+
+
+async def test_a_record_folder_that_links_into_the_working_folder_is_not_used(tmp_path):
+    work, root = tmp_path / "work", tmp_path / "records"
+    (work / "inside").mkdir(parents=True)
+    root.mkdir()
+    _link(chat_memory._folder(root, str(work)), work / "inside")
+    responder, _ = _chat(work, DANTE_CHAT_MEMORY_DIR=str(root))
+    assert "Memory is off" in await _say(responder, ASKED)
+    chat_memory.flush()
+    assert not list((work / "inside").iterdir())
+
+
+@pytest.mark.parametrize("memory, workdir", [("repo-memory", "repo"), ("records", "records/project")])
+async def test_records_outside_the_working_folder_are_fine(tmp_path, memory, workdir):
+    (tmp_path / workdir).mkdir(parents=True)
+    responder, _ = _chat(tmp_path / workdir, DANTE_CHAT_MEMORY_DIR=str(tmp_path / memory))
     assert "Memory is off" not in await _say(responder, ASKED)
 
 
@@ -445,13 +543,15 @@ async def test_a_task_that_filled_the_context_is_remembered_as_cut_off(tmp_path)
 
 
 async def test_only_files_named_like_records_are_read_or_deleted(tmp_path, monkeypatch):
-    monkeypatch.setattr(chat_memory, "MAX_RECORDS", 1)
     await _say(_chat(tmp_path)[0], ASKED)
     chat_memory.flush()
     [record] = chat_memory.DEFAULT_DIR.rglob("*.json")
-    mine = record.with_name("0-my-notes.json")
-    mine.write_text(record.read_text("utf-8").replace("commas", "MINE"), "utf-8")
+    notes, draft = record.with_name("0-my-notes.json"), record.with_name("draft.tmp")
+    for path in (notes, draft):
+        path.write_text(record.read_text("utf-8").replace("commas", "MINE"), "utf-8")
+        os.utime(path, (0, 0))
+    assert "MINE" not in await _ask(tmp_path, AGAIN)
+    monkeypatch.setattr(chat_memory, "MAX_RECORDS", 1)
     await _say(_chat(tmp_path)[0], ASKED)
     chat_memory.flush()
-    assert mine.exists() and not record.exists()
-    assert "MINE" not in await _ask(tmp_path, AGAIN)
+    assert notes.exists() and draft.exists() and not record.exists()

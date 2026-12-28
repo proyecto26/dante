@@ -179,16 +179,19 @@ class DurableHandResponder:
 
         cfg = self._config
         earlier, still_open = list(self._earlier), self._open
-        # Recorded before it starts: a cancel or an error can end this at any await.
-        self._earlier.append((text, STOPPED))
-        self._open += 1
         memory = ""
         if self._recall:
             # What already rides along as conversation is not repeated as memory.
-            carried = {asked for asked, _ in earlier[-max(CONTEXT_TURNS, still_open):]}
-            self._saved = {i: asked for i, asked in self._saved.items() if asked in carried}
+            kept = max(CONTEXT_TURNS, still_open)
+            carried = {asked for asked, _ in earlier[-kept:]}
+            self._saved = dict([(i, asked) for i, asked in self._saved.items()
+                                if asked in carried][-kept:])
             memory = await chat_memory.context_for(cfg.memory_dir, cfg.workdir, text,
                                                    frozenset(self._saved))
+            yield ""  # the read must not use up the start's time in the stall watchdog
+        # Recorded before it starts: a cancel or an error can end this at any await.
+        self._earlier.append((text, STOPPED))
+        self._open += 1
         self._recalled = bool(memory)
         inp = DurableHandInput(
             task=build_task(text, earlier, still_open, memory),
@@ -212,10 +215,9 @@ class DurableHandResponder:
             handle = await asyncio.shield(start)
         except (asyncio.CancelledError, Exception) as exc:
             # Cancelled or failed, the server may already have accepted the task.
-            if getattr(getattr(exc, "status", None), "name", "") not in _REJECTED:
-                self._remember(text, "stopped" if isinstance(exc, asyncio.CancelledError)
-                               else "unknown")
-            await _uninterrupted(_abandon(start, client, task_id))
+            status = "stopped" if isinstance(exc, asyncio.CancelledError) else "unknown"
+            await _uninterrupted(_abandon(start, client, task_id,
+                                          lambda: self._remember(text, status)))
             raise
         result_task: asyncio.Future = asyncio.ensure_future(handle.result())
         seen = 0
@@ -285,7 +287,8 @@ class DurableHandResponder:
         if cfg.memory:
             record = chat_memory.save(cfg.memory_dir, cfg.workdir, text, status, answer,
                                       notes, cfg.model_id)
-            self._saved[record] = text
+            if self._recall:
+                self._saved[record] = text
 
     @staticmethod
     async def _new_steps(handle: Any, seen: int) -> tuple[list[str], int]:
@@ -311,12 +314,17 @@ async def _uninterrupted(work: Any) -> None:
     await asyncio.shield(job)
 
 
-async def _abandon(start: asyncio.Future, client: Any, task_id: str) -> None:
+async def _abandon(start: asyncio.Future, client: Any, task_id: str,
+                   may_have_run: Callable[[], None]) -> None:
     """Cancel a task whose start was not confirmed; it may not exist."""
+    rejected = False
     try:
         await start
     except Exception as exc:  # noqa: BLE001 — accepted or not, cancel by id
         logger.warning("chat task %s may not have started: %s", task_id, exc)
+        rejected = getattr(getattr(exc, "status", None), "name", "") in _REJECTED
+    if not rejected:
+        may_have_run()
     await _cancel(client.get_workflow_handle(task_id), task_id)
 
 

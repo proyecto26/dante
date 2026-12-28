@@ -98,9 +98,12 @@ _SECRETS = [re.compile(p, flags) for p, flags in (
      rf"(?:[ \t]{{1,20}}|=)(?!-){_VALUE}", re.I),
     (r"\b(?i:sshpass|mysql(?:dump|admin)?|(?:docker|podman|npm|az|oc|cf|registry)[ \t]{1,20}login)\b"
      rf"[^\n]{{0,300}}?(?<![\w\-])-p[ \t]{{0,20}}(?!-){_VALUE}", 0),
-    (r"(?<![\w\-])(?:-u|--user)(?:[ \t]+|=)[\"']?(?!\d+:\d)[^\s:\"'/]+:[^\s\"']+[\"']?", 0),
-    # A password may have spaces, so the rest of its line goes, except after a bare "=".
-    (rf"{_PASS_NAME}(?![\w\-]{{0,40}}=[^\s=]){_SEP}[^\n]+", re.I),
+    (r"(?<![\w\-])(?:-u|--user)(?:[ \t]+|=)(?![\"']?\d+:\d)"
+     r"(?:\"[^\":\n]+:[^\"\n]+\"|'[^':\n]+:[^'\n]+'|[^\s:\"'/]+:[^\s\"']+)", 0),
+    # A password may have spaces, so the rest of its line goes.
+    (rf"{_PASS_NAME}{_SEP}[^\n]+", re.I),
+    (rf"\b(?:set|change|reset|update|cambia|cambiar)\b[^\n]{{0,40}}?{_PASS_NAME}"
+     r"[ \t]{1,20}(?:to|as|a)[ \t]{1,20}[^\s,;]+", re.I),
     (_SECRET_NAME + _SEP + _VALUE, re.I),
     # "set the password to x1": only a value that does not look like a word.
     (rf"{_PASS_NAME}{_TAIL}(?:[ \t]{{1,20}}(?:to|as|a))?[ \t]{{1,20}}[\"'`*]{{0,6}}"
@@ -144,10 +147,10 @@ def _words(text: str) -> list[str]:
 
 
 def overlaps(root: Path, workdir: str) -> bool:
-    """True when one folder holds the other: the agent could then edit its own records."""
-    a, b = (os.path.normcase(os.path.realpath(p)) for p in (root, workdir))
+    """True when the records are inside ``workdir``, also through a link."""
+    records, work = (os.path.normcase(os.path.realpath(p)) for p in (_folder(root, workdir), workdir))
     try:
-        return os.path.commonpath([a, b]) in (a, b)
+        return os.path.commonpath([records, work]) == work
     except ValueError:  # different drives
         return False
 
@@ -195,9 +198,7 @@ def _write(folder: Path, record_id: str, record: dict) -> None:
     from triforce.memory.okf import _atomic_write
 
     _atomic_write(folder / f"{record_id}.json", json.dumps(record))
-    stale = _record_files(folder)[:-MAX_RECORDS]
-    stale += [p for p in folder.glob("*.tmp") if time.time() - p.stat().st_mtime > 3600]
-    for path in stale:
+    for path in _record_files(folder)[:-MAX_RECORDS]:
         try:
             path.unlink()
         except OSError:

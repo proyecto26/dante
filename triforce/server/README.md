@@ -156,10 +156,10 @@ can still be misled by them; the sandbox is what enforces limits.
   working folder. `DANTE_CHAT_MEMORY=off` stops reading and writing.
 - Secrets: known key, token, password and private key shapes are replaced with
   `[redacted]` before writing, often with the rest of a password's line. This is
-  pattern matching and can miss some, such as a password with no label.
-- The memory folder must be outside `DANTE_CHAT_WORKDIR`, or the agent could edit
-  its own records. Otherwise the chat says that memory is off. If the agent works
-  on this repository, set `DANTE_CHAT_MEMORY_DIR` to a folder somewhere else.
+  pattern matching and can miss some, such as "use the password sunshine".
+- The records must be outside `DANTE_CHAT_WORKDIR`, or the agent could edit them.
+  Otherwise the chat says that memory is off. If the agent works on this
+  repository, set `DANTE_CHAT_MEMORY_DIR` to a folder somewhere else.
 - If a message and its records do not fit in the model's context, that connection
   stops adding records.
 

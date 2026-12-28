@@ -365,5 +365,5 @@ turn is checked again for that size.
 - Limits: redaction is pattern based, ranking matches exact words and filters
   filler in two languages only, a long request loses its middle, and stopped
   tasks have no notes.
-- A memory folder that holds the workdir, or is inside it, is not used: the agent
-  could edit its own records. The task runs without memory and the chat says so.
+- Records inside the workdir, also through a link, are not used: the agent could
+  edit them. The task runs without memory and the chat says so.
