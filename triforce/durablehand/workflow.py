@@ -4,7 +4,7 @@ Every model call and every shell command is an activity, so a worker crash
 resumes from the last *recorded* step. Recovery contract for shell commands
 (they are not idempotent):
 
-- ``dh_run_shell`` runs at most once (``maximum_attempts=1``) — never re-run
+- ``dh_run_shell`` and ``dh_write_file`` run at most once (one attempt) — never re-run
   automatically after a crash;
 - if its outcome is unknown (worker lost, heartbeat/start-to-close timeout,
   cancellation) the model is told so explicitly and must verify state before
@@ -25,6 +25,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 import asyncio
 from datetime import timedelta
+from typing import Any
 
 from temporalio import workflow
 from temporalio.common import RetryPolicy
@@ -39,6 +40,7 @@ with workflow.unsafe.imports_passed_through():
         ModelInfo,
         ShellRequest,
         ShellResult,
+        WriteRequest,
         dh_assess_shell,
         dh_judge_request,
         dh_llm_turn,
@@ -47,11 +49,13 @@ with workflow.unsafe.imports_passed_through():
         boundary_of,
         dh_sandbox_stop,
         dh_verify_approval,
+        dh_write_file,
     )
     from triforce.durablehand.core import (
         EARLIER_ANSWERS_CLOSED,
         UNVERIFIED_ANSWER,
         EARLIER_ANSWERS_TOOL,
+        WRITE_FILE_TOOL,
         Budget,
         Meter,
         SentPrompt,
@@ -73,6 +77,7 @@ with workflow.unsafe.imports_passed_through():
         render_messages,
         reply_room,
         tool_specs,
+        write_file_problem,
     )
     from triforce.durablehand.judge import JUDGE_TIMEOUT_S, JudgeVerdict
 
@@ -122,6 +127,16 @@ class DurableHandResult:
 _LLM_RETRY = RetryPolicy(maximum_attempts=3, initial_interval=timedelta(seconds=2))
 _ONCE = RetryPolicy(maximum_attempts=1)
 _PROGRESS_KEEP = 200
+_WRITE_TIMEOUT_S = 60
+_STILL_DIRTY = ("not run: the sandbox container from a command with an unknown "
+                "outcome could not be removed, and it may still be changing files. "
+                "No command runs until it is gone.")
+_INSPECT_FIRST = ("not run: a previous command has an unknown outcome. Only a simple "
+                  "read-only inspection command can run until the state is verified "
+                  "(or an operator sends resolve_recovery).")
+#: The check knows the folder by its host path, so it refuses "/workspace/...".
+_INSPECT_HOW = (" Use one plain command with a relative path, such as `ls` or `cat name`, "
+                "without /workspace, pipes or `;`.")
 #: The final removal outlasts a cancel, so its wait for a free worker slot needs an
 #: end too. Past it, the container's own lifetime cleans up.
 _FINAL_REMOVAL_DEADLINE = timedelta(minutes=10)
@@ -144,6 +159,7 @@ class DurableHandWorkflow:
         self._boundary = ""  # sent with every command; workers refuse a mismatch
         self._sandbox_dirty = False  # a container that may still run an old command
         self._earlier_answer = ""  # the one this task was given, as a tool result
+        self._write_file = False  # the write_file tool is offered
         self._progress: list[str] = []  # short human-readable steps, oldest dropped
         self._progress_total = 0
 
@@ -329,7 +345,7 @@ class DurableHandWorkflow:
                      f"{earlier.context}\n\n{EARLIER_ANSWERS_CLOSED}\n\n"
                      f"Current request:\n{earlier.request}"}], window
         label = answer_label(chosen)
-        self._earlier_answer = earlier_answer_result(earlier.answers[chosen])
+        self._earlier_answer = earlier_answer_result(earlier.answers[chosen], self._write_file)
         self._step("the request refers to an earlier answer")
         return [
             {"role": "user", "content": earlier.context},
@@ -352,6 +368,10 @@ class DurableHandWorkflow:
             )
         profile = profile_for(info.tags, inp.profile)
         specs = tool_specs(profile)
+        # patched: a task that an older worker began keeps its prompt and its tools.
+        if self._sandbox and workflow.patched("write-file"):
+            self._write_file = True
+            specs.append(WRITE_FILE_TOOL)
         window = info.loaded_context  # None: unknown, nothing is checked
         # patched: a task that an older worker began replays without the extra call.
         if inp.earlier and workflow.patched("earlier-answers"):
@@ -376,7 +396,8 @@ class DurableHandWorkflow:
                 system = build_system_prompt(profile, self._notes, inp.shell, inp.workdir)
             else:
                 system = build_system_prompt(profile, self._notes, "sh, Linux",
-                                             "/workspace", info.sandbox_network)
+                                             "/workspace", info.sandbox_network,
+                                             self._write_file)
             messages = render_messages(info.provider, system, self._history)
             need = counted = 0
             if window:
@@ -486,7 +507,12 @@ class DurableHandWorkflow:
                 first_free = False
             for call in turn.tool_calls:
                 stop = self._admission(meter, inp.budget, before_action=True)
-                if barrier and first_free:
+                if (self._write_file and call["name"] == "write_file"
+                        and turn.finish_reason == "length"):
+                    # Before the barrier: nothing is run, so it is not an inspection.
+                    result = ("not written: your reply reached its length limit, so the text "
+                              "may be cut. Write the file in parts with append.")
+                elif barrier and first_free:
                     first_free = False
                     result = await self._run_tool(call, inp, profile, meter)
                 elif barrier:
@@ -514,6 +540,8 @@ class DurableHandWorkflow:
         outcome = result.split("\n", 1)[0]
         if call.get("name") == "shell":
             self._step(f"$ {args.get('command', '')}  ->  {outcome}")
+        elif call.get("name") == "write_file":
+            self._step(f"write {args.get('path', '')}  ->  {outcome}")
         elif call.get("name") == "memory":
             self._step(f"note {args.get('op', '')} {args.get('key', '')}".rstrip())
         elif call.get("name") == "earlier_answers" and self._earlier_answer:
@@ -552,8 +580,11 @@ class DurableHandWorkflow:
             return msg
         if name == "earlier_answers" and self._earlier_answer:
             return self._earlier_answer
+        if name == "write_file" and self._write_file:
+            return await self._run_write(args, inp, profile, meter)
         if name != "shell":
-            return f"error: unknown tool {name!r}; available: shell, memory"
+            more = ", write_file" if self._write_file else ""
+            return f"error: unknown tool {name!r}; available: shell, memory{more}"
 
         command = str(args.get("command", "")).strip()
         if not command:
@@ -564,9 +595,7 @@ class DurableHandWorkflow:
                            str(args.get("purpose", "")), inp.task, self._boundary)
 
         if self._sandbox_dirty and not await self._reset_sandbox():
-            return ("not run: the sandbox container from a command with an unknown "
-                    "outcome could not be removed, and it may still be changing files. "
-                    "No command runs until it is gone.")
+            return _STILL_DIRTY
         gate: GateDecision = await workflow.execute_activity(
             dh_assess_shell, req,
             start_to_close_timeout=timedelta(seconds=60),
@@ -578,9 +607,7 @@ class DurableHandWorkflow:
             # After an uncertain command only read-only inspection may run: neither
             # an approval nor the sandbox (which allows everything) may repeat a
             # possibly half-done mutation or destroy the evidence of its outcome.
-            return ("not run: a previous command has an unknown outcome. Only a simple "
-                    "read-only inspection command can run until the state is verified "
-                    "(or an operator sends resolve_recovery).")
+            return _INSPECT_FIRST + (_INSPECT_HOW if self._write_file else "")
         if gate.verdict == "escalate":
             nonce = str(workflow.uuid4())
             self._approval = None
@@ -621,9 +648,31 @@ class DurableHandWorkflow:
                                       self._remaining_s(meter, inp.budget))
 
         self._step(f"running: {command}")
+        return await self._act(dh_run_shell, req, gate.read_only)
+
+    async def _run_write(self, args: dict, inp: DurableHandInput, profile: str,
+                         meter: Meter) -> str:
+        """Write a file. There is no command to assess: the sandbox is the boundary, and
+        the activity checks the working directory and the boundary like for a command."""
+        problem = write_file_problem(args)
+        if problem:
+            return f"error: {problem}"
+        if self._sandbox_dirty and not await self._reset_sandbox():
+            return _STILL_DIRTY
+        if self._needs_inspection:
+            return _INSPECT_FIRST + _INSPECT_HOW
+        self._step(f"writing: {args['path']}")
+        return await self._act(dh_write_file, WriteRequest(
+            args["path"], args["content"], inp.workdir,
+            clamp_timeout(_WRITE_TIMEOUT_S, profile,  # type: ignore[arg-type]
+                          self._remaining_s(meter, inp.budget)),
+            args.get("append", False), self._boundary), read_only=False)
+
+    async def _act(self, run: Any, req: ShellRequest | WriteRequest, read_only: bool) -> str:
+        """Run an activity with side effects once, and tell the model how it ended."""
         try:
             res: ShellResult = await workflow.execute_activity(
-                dh_run_shell, req,
+                run, req,
                 start_to_close_timeout=timedelta(seconds=req.timeout_s + 30),
                 heartbeat_timeout=timedelta(seconds=30),
                 retry_policy=_ONCE,  # side effects: never re-run automatically
@@ -649,9 +698,18 @@ class DurableHandWorkflow:
             )
         if res.timed_out:
             self._needs_inspection = True
+            # The activity asked Docker to remove the container but did not confirm it.
+            # (The flag: tasks begun by an older worker replay without this removal.)
+            self._sandbox_dirty = self._write_file
             return ("TIMED OUT: the command was killed and may have partially run. "
                     f"Inspect the current state before continuing.\n{res.output}")
-        if res.exit_code == 0 and gate.read_only:
+        if isinstance(req, WriteRequest) and res.exit_code not in (0, 1, -2):
+            # The copy failed halfway or the docker client was lost.
+            self._needs_inspection = True
+            return (f"OUTCOME UNKNOWN: {req.path} may be incomplete (exit {res.exit_code}). "
+                    f"Look at the file before doing anything else.{_INSPECT_HOW}\n"
+                    f"{res.output}")
+        if res.exit_code == 0 and read_only:
             # Only a successful read-only inspection clears the barrier; a failed,
             # refused or mutating command does not. In the sandbox every command
             # is allowed, so the gate reports read-only separately.

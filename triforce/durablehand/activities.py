@@ -4,6 +4,7 @@
 - ``dh_llm_turn``     one model call through the router's provider layer
 - ``dh_assess_shell`` System-One decision + ActionGate for a shell command
 - ``dh_run_shell``    run one command with heartbeats and a hard timeout
+- ``dh_write_file``   save text in the container sandbox without a shell reading it
 """
 
 from __future__ import annotations
@@ -92,6 +93,16 @@ class ShellResult:
     output: str
     exit_code: int
     timed_out: bool = False
+
+
+@dataclass
+class WriteRequest:
+    path: str
+    content: str
+    workdir: str
+    timeout_s: int
+    append: bool = False
+    boundary: str = ""  # as in ShellRequest
 
 
 @dataclass
@@ -224,6 +235,38 @@ def sandbox_exec_argv(command: str, name: str) -> list[str]:
     guard = dict(SAFE_GIT_ENV, GIT_CONFIG_VALUE_2="/dev/null")
     env = [x for k, v in guard.items() for x in ("--env", f"{k}={v}")]
     return ["docker", "exec", *env, "--workdir", SANDBOX_WORKDIR, name, "sh", "-c", command]
+
+
+#: The text arrives on stdin and the path as an argument, so the shell parses neither.
+#: Nothing is touched until all of it has arrived: a client that dies ends the input
+#: early. ``cat >`` keeps the mode of a file that exists, and links resolve in the
+#: container, as they do for any command.
+#: Exit 1: the file was not touched. Any other failure: it may be incomplete.
+_WRITE_SCRIPT = """\
+t=$(mktemp) || exit 1
+trap 'rm -f "$t"' EXIT
+cat > "$t"
+[ "$(wc -c < "$t")" -eq "$2" ] || { echo "the text arrived incomplete; nothing was written"; exit 1; }
+d=$(dirname -- "$1")
+mkdir -p -- "$d" || exit 1
+if [ -d "$1" ]; then echo "$1 is a folder"; exit 1; fi
+if [ -e "$1" ] && [ ! -w "$1" ]; then echo "$1 is not writable"; exit 1; fi
+if [ "$3" = append ]; then did="added to"; elif [ -e "$1" ]; then did=replaced; else did=created; fi
+if [ "$3" = append ]; then cat "$t" >> "$1"; else cat "$t" > "$1"; fi || exit 3
+echo "$did $1 ($2 bytes)"
+case "$(readlink -f "$1")" in
+  "$4"/*) ;;
+  *) echo "This is outside $4: it is gone when the task ends." ;;
+esac
+"""
+
+
+def sandbox_write_argv(path: str, size: int, append: bool, name: str) -> list[str]:
+    if path.startswith("-"):
+        path = f"./{path}"
+    return ["docker", "exec", "--interactive", "--workdir", SANDBOX_WORKDIR, name,
+            "sh", "-c", _WRITE_SCRIPT, "sh", path, str(size),
+            "append" if append else "replace", SANDBOX_WORKDIR]
 
 
 async def _docker(*args: str, timeout: float = 120.0) -> tuple[int, str]:
@@ -582,8 +625,33 @@ async def _read_bounded(stream: asyncio.StreamReader, limit: int) -> str:
 @activity.defn
 async def dh_run_shell(req: ShellRequest) -> ShellResult:
     """Run one command; heartbeat every 5 s; kill the process tree on timeout/cancel."""
+    return await _run(req, req.command)
+
+
+@activity.defn
+async def dh_write_file(req: WriteRequest) -> ShellResult:
+    """Save text to a file in the task's container, under the same limits as a command."""
+    if not sandbox_enabled():
+        return ShellResult("not run: files are written only in the container sandbox",
+                           exit_code=-2)
+    return await _run(req, None)
+
+
+async def _feed(stream: asyncio.StreamWriter, data: bytes) -> None:
+    try:
+        stream.write(data)
+        await stream.drain()
+    except (BrokenPipeError, ConnectionError):
+        pass  # the process ended first; its output and exit code say why
+    finally:
+        stream.close()
+
+
+async def _run(req: ShellRequest | WriteRequest, command: str | None) -> ShellResult:
+    """Run ``command``, or write the file of a ``WriteRequest``."""
     from triforce.decision.shell_policy import child_env
 
+    data: bytes | None = None
     if problem := boundary_problem(req.boundary):
         return ShellResult(f"not run: {problem}", exit_code=-2)
     if not os.path.isdir(req.workdir):
@@ -614,14 +682,18 @@ async def dh_run_shell(req: ShellRequest) -> ShellResult:
         _, err = await sandbox_ensure(req.workdir, container)
         if err:
             return ShellResult(f"not run: {err}", exit_code=-2)
-        argv = sandbox_exec_argv(req.command, container)
+        if isinstance(req, WriteRequest):
+            data = req.content.encode("utf-8")
+            argv = sandbox_write_argv(req.path, len(data), req.append, container)
+        else:
+            argv = sandbox_exec_argv(req.command, container)
         # The docker client needs the host's own environment (pipe/socket, PATH);
         # none of it reaches the container.
         env: dict[str, str] | None = None
         note = ("\n[the sandbox container was reset: anything installed or changed "
                 "outside /workspace is gone]")
     else:
-        argv = shell_argv(req.command)
+        argv = shell_argv(command or "")
         env = child_env()
 
     def kill() -> None:
@@ -629,7 +701,12 @@ async def dh_run_shell(req: ShellRequest) -> ShellResult:
         # a command that overruns takes its container with it; the next command
         # starts a fresh one.
         if container:
-            subprocess.run(["docker", "rm", "-f", container], capture_output=True, check=False)
+            # Bounded: this blocks the worker. The workflow confirms the removal.
+            try:
+                subprocess.run(["docker", "rm", "-f", container], capture_output=True,
+                               check=False, timeout=20)
+            except subprocess.TimeoutExpired:
+                pass
         _kill_tree(proc.pid)
 
     proc = await asyncio.create_subprocess_exec(
@@ -638,9 +715,11 @@ async def dh_run_shell(req: ShellRequest) -> ShellResult:
         env=env,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.STDOUT,
-        stdin=asyncio.subprocess.DEVNULL,
+        stdin=asyncio.subprocess.DEVNULL if data is None else asyncio.subprocess.PIPE,
         **kwargs,
     )
+    # A task of its own: the deadline below also covers a process that never reads.
+    feeder = None if data is None else asyncio.ensure_future(_feed(proc.stdin, data))
     from triforce.durablehand.core import MAX_TOOL_OUTPUT_CHARS
 
     assert proc.stdout is not None
@@ -681,6 +760,10 @@ async def dh_run_shell(req: ShellRequest) -> ShellResult:
     except asyncio.CancelledError:
         kill()
         raise
+    finally:
+        if feeder:
+            feeder.cancel()
+            await asyncio.gather(feeder, return_exceptions=True)
 
 
 def _kill_tree(pid: int) -> None:
@@ -697,4 +780,4 @@ def _kill_tree(pid: int) -> None:
 
 
 ALL_ACTIVITIES = [dh_resolve_model, dh_judge_request, dh_llm_turn, dh_assess_shell,
-                  dh_run_shell, dh_verify_approval, dh_sandbox_stop]
+                  dh_run_shell, dh_write_file, dh_verify_approval, dh_sandbox_stop]

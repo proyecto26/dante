@@ -137,6 +137,7 @@ from triforce.durablehand.activities import (  # noqa: E402
     ModelInfo,
     ShellRequest,
     ShellResult,
+    WriteRequest,
 )
 from triforce.durablehand.core import Budget as _Budget  # noqa: E402
 from triforce.durablehand.workflow import DurableHandInput, DurableHandWorkflow  # noqa: E402
@@ -206,6 +207,21 @@ async def fake_shell(req: ShellRequest) -> ShellResult:
     return ShellResult(f"ran {req.command}", 0)
 
 
+WROTE: list = []
+
+
+@activity.defn(name="dh_write_file")
+async def fake_write(req: WriteRequest) -> ShellResult:
+    if "crash" in req.path:
+        raise RuntimeError("worker lost")
+    if "slow" in req.path:
+        return ShellResult("killed", -1, timed_out=True)
+    if "diskfull" in req.path:
+        return ShellResult("No space left on device", 3)
+    WROTE.append(req)
+    return ShellResult(f"created {req.path}", 0)
+
+
 def call(cid, name, **args):
     return {"id": cid, "name": name, "args": args}
 
@@ -225,7 +241,7 @@ async def env():
 def _worker(env, q):
     return Worker(env.client, task_queue=q, workflows=[DurableHandWorkflow],
                   activities=[fake_resolve, fake_llm, fake_assess, fake_shell, fake_verify,
-                              fake_stop])
+                              fake_stop, fake_write])
 
 
 async def run_wf(env, inp):
@@ -708,6 +724,45 @@ class TestSandbox:
             assert r.exit_code == 0 and "alive" in r.output
             _, net = await a._docker("inspect", "-f", "{{.HostConfig.NetworkMode}}", name)
             assert net == "none"
+            # -- write_file: the text and the path reach the file as they are
+            text = ("Total $2,500 `touch ran1` $(touch ran2) ${HOME} %s \\n 'a' \"b\"\n"
+                    "EOF\r\n\ttab ñ 日本 no newline at the end")
+            save = lambda path, content, append=False: activity_env().run(  # noqa: E731
+                a.dh_write_file, a.WriteRequest(path, content, str(tmp_path), 60, append,
+                                                "docker:none"))
+            for path in ("new/deep/a $(touch ran3) `touch ran4`.txt", "-n", "/workspace/abs.txt"):
+                r = await save(path, text)
+                assert r.exit_code == 0 and "created" in r.output, r.output
+                assert "outside" not in r.output
+                on_host = tmp_path / path.removeprefix("/workspace/")
+                assert on_host.read_bytes() == text.encode("utf-8")
+            assert not list(tmp_path.rglob("ran*"))                 # nothing in it was run
+            await run("chmod 755 abs.txt")
+            r = await save("abs.txt", "short")
+            assert "replaced" in r.output and (tmp_path / "abs.txt").read_bytes() == b"short"
+            r = await run("[ -x abs.txt ] && echo keeps mode")
+            assert "keeps mode" in r.output
+            big = "0123456789abcde\n" * 40_000                      # longer than a pipe holds
+            assert (await save("abs.txt", big, append=True)).exit_code == 0
+            assert (tmp_path / "abs.txt").read_bytes() == b"short" + big.encode()
+            assert (await save("empty.txt", "")).exit_code == 0
+            assert (tmp_path / "empty.txt").read_bytes() == b""
+            r = await save("new", "x")                              # a folder
+            assert r.exit_code == 1 and (tmp_path / "new").is_dir()
+            r = await save("/dev/full", "x")                        # the copy itself fails
+            assert r.exit_code == 3
+            r = await save("../tmp/note.txt", "x")
+            assert r.exit_code == 0 and "gone when the task ends" in r.output
+            await run("ln -s /tmp/linked.txt link.txt")
+            r = await save("link.txt", "x")                         # in the folder, points out
+            assert r.exit_code == 0 and "gone when the task ends" in r.output
+            # a client that dies halfway ends the input early: the file is left alone
+            import subprocess
+            await save("keep.txt", "keep me")
+            argv = a.sandbox_write_argv("keep.txt", 100, False, name)
+            cut = subprocess.run(argv, input=b"half", capture_output=True)
+            assert cut.returncode == 1 and b"nothing was written" in cut.stdout
+            assert (tmp_path / "keep.txt").read_bytes() == b"keep me"
         finally:
             await activity_env().run(a.dh_sandbox_stop, "")
         import subprocess
@@ -903,3 +958,216 @@ async def test_removal_queued_behind_a_command_has_a_deadline(env):
         # Without a limit the server records 0 or the run's own (unlimited) timeout.
         assert limit.ToTimedelta() == timedelta(minutes=10)
         await handle.terminate()
+
+
+# ---------------------------------------------------------------------------
+# write_file: text reaches a file without a shell (issue #27)
+# ---------------------------------------------------------------------------
+TEXT = "costs $2,500, run `rm old.csv` or $(date)"
+
+
+async def run_capturing(env, monkeypatch, model_id="boxed"):
+    """Run SCRIPT and return (result, requests to the agent's model)."""
+    seen = []
+
+    @activity.defn(name="dh_llm_turn")
+    async def spy(req: LLMTurnRequest) -> LLMTurnResult:
+        seen.append(req)
+        return SCRIPT.pop(0)
+
+    monkeypatch.setitem(globals(), "fake_llm", spy)
+    RAN.clear()
+    WROTE.clear()
+    res = await run_wf(env, DurableHandInput(task="t", model_id=model_id))
+    return res, seen
+
+
+async def test_write_file_passes_the_text_on_unchanged(env, monkeypatch):
+    SCRIPT[:] = [
+        LLMTurnResult("", [call("c1", "write_file", path="a.md", content=TEXT),
+                           call("c2", "write_file", path="a.md", content="more", append=True)],
+                      {}, "lmstudio"),
+        LLMTurnResult("saved", [], {}, "lmstudio"),
+    ]
+    res, seen = await run_capturing(env, monkeypatch)
+    assert res.status == "done" and RAN == []
+    assert [(w.path, w.content, w.append, w.boundary) for w in WROTE] == [
+        ("a.md", TEXT, False, "docker:none"), ("a.md", "more", True, "docker:none")]
+    assert "write_file" in [t["function"]["name"] for t in seen[0].tools]
+    assert "write_file" in seen[0].messages[0]["content"]
+
+
+async def test_write_file_is_not_offered_on_the_host(env, monkeypatch):
+    SCRIPT[:] = [
+        LLMTurnResult("", [call("c1", "write_file", path="a.md", content=TEXT)], {}, "lmstudio"),
+        LLMTurnResult("ok", [], {}, "lmstudio"),
+    ]
+    _, seen = await run_capturing(env, monkeypatch, model_id="m")
+    assert WROTE == [] and "unknown tool" in seen[1].messages[-1]["content"]
+    assert "write_file" not in str(seen[0].tools) + seen[0].messages[0]["content"]
+
+
+async def test_write_file_waits_behind_the_recovery_barrier(env, monkeypatch):
+    SCRIPT[:] = [
+        LLMTurnResult("", [call("a", "write_file", path="crash.md", content="x"),
+                           call("b", "write_file", path="b.md", content="x")], {}, "lmstudio"),
+        LLMTurnResult("", [call("c", "write_file", path="c.md", content="x")], {}, "lmstudio"),
+        LLMTurnResult("", [call("d", "shell", command="ls")], {}, "lmstudio"),
+        LLMTurnResult("", [call("e", "write_file", path="e.md", content="x")], {}, "lmstudio"),
+        LLMTurnResult("ok", [], {}, "lmstudio"),
+    ]
+    STOPPED.clear()
+    res, _ = await run_capturing(env, monkeypatch)
+    assert res.status == "done" and [w.path for w in WROTE] == ["e.md"]
+    assert len(STOPPED) == 2  # the lost write took its container with it
+
+
+async def test_write_file_refuses_a_reply_that_was_cut(env, monkeypatch):
+    SCRIPT[:] = [
+        LLMTurnResult("", [call("a", "write_file", path="a.md", content="half")], {}, "lmstudio",
+                      finish_reason="length"),
+        LLMTurnResult("ok", [], {}, "lmstudio"),
+    ]
+    _, seen = await run_capturing(env, monkeypatch)
+    assert WROTE == [] and "append" in seen[1].messages[-1]["content"]
+
+
+@pytest.mark.parametrize("args", [
+    {"content": "x"}, {"path": " ", "content": "x"}, {"path": " a", "content": "x"}, {"path": "a\\b.txt", "content": "x"},
+    {"path": "a\nb", "content": "x"}, {"path": "a\0b", "content": "x"},
+    {"path": "~/a", "content": "x"}, {"path": "C:/a.txt", "content": "x"},
+    {"path": "new/", "content": "x"}, {"path": "a"}, {"path": "a", "content": {"k": 1}},
+    {"path": "a", "content": "x", "append": "no"}, {"path": "a", "content": "\ud83d"},
+    {"_raw": '{"path": "a", "content": "ha'},
+])
+def test_write_file_refuses_unusable_arguments(args):
+    from triforce.durablehand.core import write_file_problem
+
+    assert write_file_problem(args)
+    assert not write_file_problem({"path": "a/b c.txt", "content": ""})
+
+
+@pytest.mark.parametrize("sandbox,network,boundary", [
+    ("", "", "host"), ("", "", "docker:none"), ("docker", "bridge", "docker:none"),
+    ("docker", "", ""),
+])
+async def test_write_file_keeps_to_the_sandbox(monkeypatch, tmp_path, sandbox, network, boundary):
+    from temporalio.testing import ActivityEnvironment
+
+    from triforce.durablehand import activities as a
+
+    monkeypatch.setenv("DURABLEHAND_WORKDIRS", str(tmp_path))
+    monkeypatch.setenv("DURABLEHAND_SANDBOX", sandbox)
+    monkeypatch.setenv("DURABLEHAND_SANDBOX_NETWORK", network)
+
+    async def no_process(*args, **kwargs):
+        raise AssertionError("a process was started")
+
+    monkeypatch.setattr(a.asyncio, "create_subprocess_exec", no_process)
+    res = await ActivityEnvironment().run(
+        a.dh_write_file, WriteRequest("a.txt", "x", str(tmp_path), 5, boundary=boundary))
+    assert res.exit_code == -2 and not list(tmp_path.iterdir())
+
+
+@pytest.mark.parametrize("path,removals", [("slow.md", 2), ("diskfull.md", 1)])
+async def test_a_write_that_may_be_partial_stops_the_next_ones(env, monkeypatch, path, removals):
+    SCRIPT[:] = [
+        LLMTurnResult("", [call("a", "write_file", path=path, content="x"),
+                           call("b", "write_file", path=path, content="y", append=True)],
+                      {}, "lmstudio"),
+        LLMTurnResult("", [call("c", "write_file", path="c.md", content="x")], {}, "lmstudio"),
+        LLMTurnResult("", [call("d", "shell", command="ls")], {}, "lmstudio"),
+        LLMTurnResult("", [call("e", "write_file", path="e.md", content="x")], {}, "lmstudio"),
+        LLMTurnResult("ok", [], {}, "lmstudio"),
+    ]
+    STOPPED.clear()
+    res, _ = await run_capturing(env, monkeypatch)
+    assert res.status == "done" and [w.path for w in WROTE] == ["e.md"]
+    assert len(STOPPED) == removals  # a timeout confirms that its container is gone
+
+
+async def test_nothing_runs_after_a_timeout_until_the_container_is_gone(env, monkeypatch):
+    SCRIPT[:] = [
+        LLMTurnResult("", [call("a", "write_file", path="slow.md", content="x")], {}, "lmstudio"),
+        LLMTurnResult("", [call("b", "shell", command="ls")], {}, "lmstudio"),
+        LLMTurnResult("gave up", [], {}, "lmstudio"),
+    ]
+    STOP_FAILS.append(1)
+    try:
+        res, seen = await run_capturing(env, monkeypatch)
+    finally:
+        STOP_FAILS.clear()
+    assert res.status == "unknown_outcome" and RAN == []
+    assert "could not be removed" in seen[2].messages[-1]["content"]
+
+
+async def test_a_cut_reply_on_the_host_is_no_write_file_matter(env, monkeypatch):
+    """A task without the tool takes the same path as before it existed."""
+    SCRIPT[:] = [
+        LLMTurnResult("", [call("a", "shell", command="crash now")], {}, "lmstudio"),
+        LLMTurnResult("", [call("b", "write_file", path="a", content="x"),
+                           call("c", "shell", command="ls")], {}, "lmstudio",
+                      finish_reason="length"),
+        LLMTurnResult("ok", [], {}, "lmstudio"),
+    ]
+    _, seen = await run_capturing(env, monkeypatch, model_id="m")
+    assert RAN == [] and "unknown tool" in seen[2].messages[-2]["content"]
+
+
+@pytest.mark.parametrize("script,timeout,cancel", [
+    ("import time; time.sleep(60)", 2, False),   # never reads: the pipe stays full
+    ("import time; time.sleep(60)", 60, True),   # cancelled while the text is sent
+    ("print('bye')", 30, False),                 # ends without reading
+])
+async def test_sending_the_text_never_hangs(monkeypatch, tmp_path, script, timeout, cancel):
+    import sys
+
+    from temporalio.testing import ActivityEnvironment
+
+    from triforce.durablehand import activities as a
+
+    async def ready(*_):
+        return False, ""
+
+    monkeypatch.setenv("DURABLEHAND_SANDBOX", "docker")
+    monkeypatch.delenv("DURABLEHAND_SANDBOX_NETWORK", raising=False)
+    monkeypatch.setenv("DURABLEHAND_WORKDIRS", str(tmp_path))
+    monkeypatch.setattr(a, "sandbox_user", lambda: None)
+    monkeypatch.setattr(a, "sandbox_ensure", ready)
+    monkeypatch.setattr(a, "sandbox_write_argv", lambda *_: [sys.executable, "-c", script])
+    removed = []
+    real_run = a.subprocess.run
+    monkeypatch.setattr(a.subprocess, "run", lambda argv, **k: (
+        removed.append(k["timeout"]) if argv[0] == "docker" else real_run(argv, **k)))
+    before = asyncio.all_tasks()
+    task = asyncio.ensure_future(ActivityEnvironment().run(
+        a.dh_write_file, WriteRequest("a", "x" * 5_000_000, str(tmp_path), timeout,
+                                      boundary="docker:none")))
+    if cancel:
+        await asyncio.sleep(1)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(task, 20)
+    else:
+        res = await asyncio.wait_for(task, 20)
+        assert res.timed_out == (timeout == 2)
+    assert bool(removed) == (cancel or timeout == 2)
+    assert not [t for t in asyncio.all_tasks() if "_feed" in repr(t)]
+    for _ in range(100):  # the output reader ends once the killed process is gone
+        if asyncio.all_tasks() <= before:
+            break
+        await asyncio.sleep(0.05)
+    assert asyncio.all_tasks() <= before
+
+
+async def test_a_refused_write_does_not_use_up_the_inspection(env, monkeypatch):
+    SCRIPT[:] = [
+        LLMTurnResult("", [call("a", "shell", command="crash now")], {}, "lmstudio"),
+        LLMTurnResult("", [call("b", "write_file", path="a", content="x"),
+                           call("c", "shell", command="ls"),
+                           call("d", "shell", command="ls")], {}, "lmstudio",
+                      finish_reason="length"),
+        LLMTurnResult("ok", [], {}, "lmstudio"),
+    ]
+    res, _ = await run_capturing(env, monkeypatch)
+    assert res.status == "done" and RAN == ["ls"] and WROTE == []

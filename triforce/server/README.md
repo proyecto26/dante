@@ -163,6 +163,14 @@ To upgrade, let running tasks end, stop the chat server, restart all workers, th
 start the server. Stopping the server cancels tasks that still run. An older worker runs the task without the earlier answers, and
 an older server still puts them into the task.
 
+### Files the agent writes
+
+The agent has a `write_file` tool: prices, backticks and `$(...)` stay as written and
+nothing in the text runs. The step shows as `write notes.md -> exit 0`. It can still use
+`echo` in a command, and it can replace a file, so use a folder under git and check
+`git diff`. After an
+upgrade, restart all workers together: an older one cannot write files this way.
+
 ### Memory between tasks
 
 When a task that ran ends, one record is saved on this machine: time, request,
