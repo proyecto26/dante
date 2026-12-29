@@ -16,8 +16,13 @@ from triforce.llm.providers.base import Provider, ProviderResponse
 logger = logging.getLogger(__name__)
 
 
+#: What .env.example used to ship; a copy of it is not a key.
+_PLACEHOLDER = "your-api-key-here"
+
+
 def _api_key() -> str:
-    return os.getenv("GOOGLE_API_KEY") or os.getenv("GEMINI_API_KEY") or ""
+    keys = (os.getenv("GOOGLE_API_KEY"), os.getenv("GEMINI_API_KEY"))
+    return next((k for k in keys if k and k != _PLACEHOLDER), "")
 
 
 def have_gemini_credentials() -> bool:

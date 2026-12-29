@@ -17,6 +17,7 @@ import json
 import logging
 import os
 import re
+import threading
 import time
 from typing import Any
 
@@ -88,6 +89,7 @@ class LMStudioProvider(Provider):
             base_url or os.getenv("LMSTUDIO_BASE_URL") or DEFAULT_LMSTUDIO_BASE_URL
         ).rstrip("/")
         self._api_key = api_key or os.getenv("LMSTUDIO_API_KEY", "lm-studio")
+        self._health_lock = threading.Lock()
         self._last_health_check: float = 0.0
         self._last_health_result: bool = False
         self._listed: frozenset[str] = frozenset()  # model ids of the last check
@@ -100,6 +102,12 @@ class LMStudioProvider(Provider):
         return {"Authorization": f"Bearer {self._api_key}"}
 
     def health(self, timeout_ms: int = 200) -> bool:
+        # Whoever asks during a check waits for it. Reading the previous answer
+        # would send an agent to its cloud fallback while LM Studio is up.
+        with self._health_lock:
+            return self._check_health(timeout_ms)
+
+    def _check_health(self, timeout_ms: int) -> bool:
         now = time.time()
         if now - self._last_health_check < 30:
             return self._last_health_result
