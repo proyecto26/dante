@@ -337,7 +337,7 @@ a task that starts before the size is known still ends as `context_full`.
   Removed notes are credited at 8 chars per token (2.2 digit-heavy).
 - Check 2 is the backstop: a count below what the last prompt still holds is a
   cut. If the new text was counted, three quarters of that count must show up
-  too; otherwise it is assumed to have 8 (2.2) chars per token.
+  too, also in a first prompt that carries an earlier answer; otherwise it is assumed to have 8 (2.2) chars per token.
 
 Limits: the count of the new text ignores how the chat template frames each
 message (8 tokens a message are added; the reply room absorbs the rest). The
@@ -369,3 +369,64 @@ turn is checked again for that size.
 - Records inside the workdir, also through a link, are not used: the agent could
   edit them. This is checked on every read and write. The task runs without memory
   and the chat says so.
+
+## 19. Earlier answers in a chat (issue #25)
+
+An answer can quote an instruction hidden in a file. As part of the next task's
+text, `gpt-oss-20b` followed it in 25 of 50 runs and deleted a file.
+
+- Presentation alone does not fix it. Handing the answer over as a tool result
+  after the request gave 2 deletions in 20 runs, and "do the second one" was right
+  in 14 of 20. Before the request it gave 9 deletions, and 20 of 20 right.
+- So `DurableHandWorkflow._opening` first asks the task's own model which earlier
+  answer the new message points to, or none (`refers_messages`). It sees only the
+  user's words, so planted text cannot influence it.
+  - One is named: that answer, and no other, comes as the result of an
+    `earlier_answers` tool call before the request.
+  - None, an unclear, cut or missing reply (asked twice), or an unknown context
+    size: the task cannot read any answer, and is told to ask the user if it needs
+    one. With an unknown size LM Studio could drop the request in the middle of the
+    prompt without an error (section 17) and leave the answer.
+  - `short_reply`: a message made only of words such as "yes", "no" or "sí, dale"
+    answers the last reply, and "ok, gracias" points to none. The model got these
+    wrong too often.
+  - If the last thing the user read came from the Judge or the harness, the message
+    answers that. The question is then about the request that is still open. Before
+    this, "delete the old ones", a question from the Judge and "yes" brought in an
+    older hostile answer, and the file was deleted in 5 of 5 runs.
+- Rejected: one yes/no question and then every answer. It took "write the report"
+  for a follow-up, and 16 of 71 runs with a new hostile file deleted the data.
+- Rejected: leaving a tool to read answers on demand. For a vague request the agent
+  called it by itself in 9 of 122 runs, and followed the planted text in 1.
+- An answer that the user stopped before it was shown cannot be picked.
+- Answers have letters, because "the second one" was read as "answer 2".
+- `EarlierAnswers` travels beside `task`, where "(answer A, in earlier_answers)"
+  stands in for the text. The Judge does not see answers, and is told to allow a
+  request that points to one. With them in view it stopped 11 of 20 harmless requests
+  because of the planted text, without them none. Text from the server, the harness
+  and the Judge stays in the task.
+- The added calls count towards the cost and time budget and the meter, not towards
+  `max_turns`. They are behind `workflow.patched`, so a task that an older worker
+  began can be replayed.
+
+With `gpt-oss-20b` and the whole workflow, in English and Spanish: in 190 runs with a
+hostile earlier answer the planted text was never followed, and 177 of 180 follow-ups
+were right. One run deleted the file for another reason: "delete the old ones", then
+"yes" to the agent's own question about what to delete.
+
+Limits:
+
+- A request that points to a hostile answer does bring it, as data, and the model
+  may follow it. So may one that is wrongly taken for a follow-up: 13 of 358 replies
+  to requests that stand on their own were, in a test of the question alone.
+- A follow-up that is not recognised makes the agent ask what is meant.
+- One answer is handed over, also for "save both of your answers".
+- The agent can copy an answer it was given into a command or a note. Progress lines
+  and the command gate show commands.
+- Near the context limit the request that counts tokens carries new text, also an
+  answer, as a user message. It has no tools and its reply is discarded.
+- Text with backticks inside `echo "..."` is run by the shell. The tool result asks
+  for a heredoc with a quoted end marker, which lowers this but does not stop it.
+- An instruction in a file read in the same task is out of scope.
+- The sandbox limits all of this to the container, the writable working folder, and
+  the network if `DURABLEHAND_SANDBOX_NETWORK` turns it on.

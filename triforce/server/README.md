@@ -100,7 +100,8 @@ It needs a Temporal server and a worker on the same machine started with
 ### The Judge step
 
 Before a container starts or the agent's first model call, a local model reviews
-the request once (with the context the task carries) and answers:
+the request once (with what you asked before, not what the agent answered) and
+says one of:
 
 - `allow` — the task runs. Ordinary work in the folder, including editing and
   deleting files there on request, is allowed.
@@ -134,6 +135,33 @@ at a git repository or a copy. `chat.cancel` and a dropped connection cancel
 the task. Each message is a new task; the last three exchanges of the
 connection ride along as context, cut to 1,500 characters each once their task
 has run. `DANTE_FORCE_SIMULATED=1` still wins.
+
+The agent's own answers are kept apart from your words, because an answer can
+quote an instruction hidden in a file. When there is one, the chat model first
+gets a short question: does the new message point to an earlier answer, and to
+which? It sees only what you wrote. For "do the second one" or "save that" the
+agent gets that one answer, as data. Otherwise, and when the reply is unclear, it
+gets none and cannot read them. If LM Studio does not report the context size, no
+answer is handed over.
+
+Short messages are not left to the model: "yes" or "no" means the agent's last
+answer, and "thanks" means none. An answer you stopped before it was shown is never
+used. After a question from the Judge or a stopped task, your message
+is read as the reply to that.
+
+The question takes about 1 s with `gpt-oss-20b` and is asked again once if the
+reply is unclear. It counts towards the tokens shown, not towards
+`DANTE_CHAT_MAX_TURNS`. The model is sometimes wrong. If the agent asks what you
+mean, name it: "the second option you listed". A request that needs two earlier
+answers gets only one of them.
+
+If you ask for something that points to an answer with a planted instruction, the
+agent reads it and may still follow it. The container can change anything in the
+working folder, and can reach the network if you turned that on.
+
+To upgrade, let running tasks end, stop the chat server, restart all workers, then
+start the server. Stopping the server cancels tasks that still run. An older worker runs the task without the earlier answers, and
+an older server still puts them into the task.
 
 ### Memory between tasks
 

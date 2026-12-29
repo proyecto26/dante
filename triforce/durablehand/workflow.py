@@ -49,6 +49,9 @@ with workflow.unsafe.imports_passed_through():
         dh_verify_approval,
     )
     from triforce.durablehand.core import (
+        EARLIER_ANSWERS_CLOSED,
+        UNVERIFIED_ANSWER,
+        EARLIER_ANSWERS_TOOL,
         Budget,
         Meter,
         SentPrompt,
@@ -57,15 +60,34 @@ with workflow.unsafe.imports_passed_through():
         clamp_timeout,
         context_cut,
         context_full_message,
+        answer_index,
+        answer_label,
+        earlier_answer_result,
         most_tokens,
         next_prompt,
+        points_to_none,
         profile_for,
         provider_tools,
+        refers_messages,
+        short_reply,
         render_messages,
         reply_room,
         tool_specs,
     )
     from triforce.durablehand.judge import JUDGE_TIMEOUT_S, JudgeVerdict
+
+
+@dataclass
+class EarlierAnswers:
+    """What the agent wrote earlier in a conversation. It can quote an instruction
+    hidden in a file, so it is kept apart from the user's words."""
+
+    context: str  # the conversation, with "(answer A, in earlier_answers)" in place of each
+    request: str  # the current request on its own
+    answers: list[str]
+    asked: list[str]  # the request each answer replied to
+    last_reply: bool  # the last thing the user read was one of these answers
+    open_: str  # requests before this one that did not finish, or got a question
 
 
 @dataclass
@@ -82,6 +104,8 @@ class DurableHandInput:
     require_sandbox: bool = False
     # Have a local model review the request before anything starts.
     judge: bool = False
+    # ``task`` already holds the context and the request, without the answers.
+    earlier: EarlierAnswers | None = None
 
 
 @dataclass
@@ -119,6 +143,7 @@ class DurableHandWorkflow:
         self._sandbox = False
         self._boundary = ""  # sent with every command; workers refuse a mismatch
         self._sandbox_dirty = False  # a container that may still run an old command
+        self._earlier_answer = ""  # the one this task was given, as a tool result
         self._progress: list[str] = []  # short human-readable steps, oldest dropped
         self._progress_total = 0
 
@@ -250,6 +275,72 @@ class DurableHandWorkflow:
             meter,
         )
 
+    async def _opening(self, earlier: EarlierAnswers, inp: DurableHandInput,
+                       meter: Meter, window: int | None) -> tuple[list[dict], int | None]:
+        """The first messages of a task that follows earlier answers, and the context
+        size as known now.
+
+        One answer is handed over, and only when the user's own words point to it.
+        Otherwise the task cannot read any: an instruction quoted in one must not be in
+        front of the agent while it works on something else.
+        """
+        short = short_reply(earlier.request)
+        said, replied = earlier.request, ""
+        if not earlier.last_reply:
+            # The user answers the Judge or the harness. "yes" points to nothing then,
+            # but the request that was asked about may.
+            said, replied = (earlier.open_, said) if earlier.open_ else (said, "")
+        bare = earlier.last_reply and short == "answer"
+        none = short == "thanks" or (short == "answer" and not bare and not replied)
+        chosen = len(earlier.answers) - 1 if bare else None
+        for _ in range(2):  # a small model now and then sends an empty or broken reply
+            if none or (bare and window) or self._admission(meter, inp.budget):
+                break
+            try:
+                reply: LLMTurnResult = await workflow.execute_activity(
+                    dh_llm_turn,
+                    LLMTurnRequest(inp.model_id, refers_messages(earlier.asked, said, replied),
+                                   temperature=0.0, max_tokens=2048),
+                    start_to_close_timeout=self._llm_timeout(meter, inp.budget),
+                    retry_policy=_ONCE,
+                )
+            except ActivityError as exc:
+                if is_cancelled_exception(exc):
+                    raise
+                meter.usage_known = False  # it may have been served and paid for
+                continue
+            if not reply.overflow:
+                meter.spend(reply.usage)
+            if window and reply.loaded_context:
+                window = min(window, reply.loaded_context)
+            else:
+                window = window or reply.loaded_context
+            self._meter_line = meter.status_line(workflow.now().timestamp(), window)
+            if bare:
+                break  # asked only for the context size
+            if reply.finish_reason != "length":  # a cut reply may only look complete
+                chosen = answer_index(reply.text, len(earlier.answers))
+                if chosen is not None or points_to_none(reply.text):
+                    break
+        if chosen is None or not window:
+            # Size unknown: LM Studio drops messages between the first and the last
+            # without an error, so the request could be lost and the answer stay.
+            return [{"role": "user", "content":
+                     f"{earlier.context}\n\n{EARLIER_ANSWERS_CLOSED}\n\n"
+                     f"Current request:\n{earlier.request}"}], window
+        label = answer_label(chosen)
+        self._earlier_answer = earlier_answer_result(earlier.answers[chosen])
+        self._step("the request refers to an earlier answer")
+        return [
+            {"role": "user", "content": earlier.context},
+            {"role": "assistant", "content": "",
+             "tool_calls": [{"id": "dh_0", "name": "earlier_answers", "args": {}}]},
+            {"role": "tool", "tool_call_id": "dh_0", "name": "earlier_answers",
+             "content": self._earlier_answer},
+            {"role": "user", "content":
+             f"Current request (it refers to your answer {label}):\n{earlier.request}"},
+        ], window
+
     async def _loop(self, inp: DurableHandInput, info: ModelInfo) -> DurableHandResult:
         meter = Meter(cost_per_1k=info.cost_per_1k, started_at=workflow.now().timestamp())
         if not info.supported:
@@ -260,9 +351,20 @@ class DurableHandWorkflow:
                 meter,
             )
         profile = profile_for(info.tags, inp.profile)
-        tools = provider_tools(info.provider, tool_specs(profile))
-        self._history.append({"role": "user", "content": inp.task})
+        specs = tool_specs(profile)
         window = info.loaded_context  # None: unknown, nothing is checked
+        # patched: a task that an older worker began replays without the extra call.
+        if inp.earlier and workflow.patched("earlier-answers"):
+            stop = self._admission(meter, inp.budget)
+            if stop:
+                return self._stopped("budget", f"Stopped: {stop}.", meter)
+            opening, window = await self._opening(inp.earlier, inp, meter, window)
+            self._history += opening
+            if self._earlier_answer:
+                specs.append(EARLIER_ANSWERS_TOOL)
+        else:
+            self._history.append({"role": "user", "content": inp.task})
+        tools = provider_tools(info.provider, specs)
         sent = SentPrompt()
 
         while True:
@@ -343,7 +445,7 @@ class DurableHandWorkflow:
                 if turn.overflow:
                     why = "the server refused the prompt as too long"
                 elif used and context_cut(sent, messages, tools, window, used,
-                                         counted):
+                                         counted, bool(self._earlier_answer)):
                     why = (f"the server read only {used} prompt tokens of a longer "
                            "conversation, so part of it was dropped and the answer "
                            "was not acted on")
@@ -369,7 +471,7 @@ class DurableHandWorkflow:
                     return self._result(
                         "unknown_outcome",
                         "A command's outcome is unknown and was never verified. "
-                        f"Model's unverified answer: {turn.text}",
+                        f"{UNVERIFIED_ANSWER} {turn.text}",
                         meter,
                     )
                 return self._result("done", turn.text, meter)
@@ -414,6 +516,8 @@ class DurableHandWorkflow:
             self._step(f"$ {args.get('command', '')}  ->  {outcome}")
         elif call.get("name") == "memory":
             self._step(f"note {args.get('op', '')} {args.get('key', '')}".rstrip())
+        elif call.get("name") == "earlier_answers" and self._earlier_answer:
+            self._step("read the earlier answer again")
         else:
             self._step(f"{call.get('name')}: {outcome}")
 
@@ -446,6 +550,8 @@ class DurableHandWorkflow:
         if name == "memory":
             self._notes, msg = apply_memory_op(self._notes, args)
             return msg
+        if name == "earlier_answers" and self._earlier_answer:
+            return self._earlier_answer
         if name != "shell":
             return f"error: unknown tool {name!r}; available: shell, memory"
 

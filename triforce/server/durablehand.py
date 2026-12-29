@@ -33,7 +33,7 @@ import os
 import uuid
 from datetime import timedelta
 from pathlib import Path
-from typing import Any, AsyncIterator, Awaitable, Callable, Optional
+from typing import Any, AsyncIterator, Awaitable, Callable, NamedTuple, Optional
 
 from triforce.server import chat_memory
 
@@ -48,14 +48,31 @@ OPEN_CHARS = 20000
 # A start refused with one of these was never accepted, so nothing ran.
 _REJECTED = {"NOT_FOUND", "INVALID_ARGUMENT", "PERMISSION_DENIED", "UNAUTHENTICATED",
              "FAILED_PRECONDITION", "RESOURCE_EXHAUSTED"}
+
+
+class Exchange(NamedTuple):
+    """One request of this connection and what was answered."""
+
+    asked: str
+    answered: str
+    #: The agent wrote it, so it can quote an instruction hidden in a file. The rest
+    #: comes from the server, the harness or the Judge, who never see such text.
+    by_agent: bool = False
+    #: A command of that task may have run without a known result.
+    unknown: bool = False
+    #: The user got to see it. Only then can their words point to it.
+    shown: bool = False
+
+
+# Results whose text the agent did not write.
+_NOT_BY_AGENT = {"ask", "refused", "budget", "context_full", "error"}
 STOPPED = "[stopped] This did not finish. Part of it may have run; check before repeating it."
-TOO_LONG = ("(an earlier request, too long to repeat here)",
-            "[stopped] It did not finish. Part of it may have run; check the folder before "
-            "repeating any change.")
-
-
-NOT_RUN = ("(an earlier request, too long for the model's context)",
-           "[context_full] It did not fit, so nothing was run for it.")
+TOO_LONG = Exchange(
+    "(an earlier request, too long to repeat here)",
+    "[stopped] It did not finish. Part of it may have run; check the folder before "
+    "repeating any change.")
+NOT_RUN = Exchange("(an earlier request, too long for the model's context)",
+                   "[context_full] It did not fit, so nothing was run for it.")
 
 
 def chat_backend_is_durablehand(env=None) -> bool:
@@ -100,29 +117,42 @@ def _clip(text: str, limit: int = CONTEXT_CHARS) -> str:
     return text if len(text) <= limit else text[: limit - 3] + "..."
 
 
-def build_task(text: str, earlier: list[tuple[str, str]], still_open: int = 0,
-               memory: str = "") -> str:
-    """The task for one message, with the last few exchanges as context.
+def build_context(earlier: list[Exchange], still_open: int = 0,
+                  memory: str = "") -> tuple[str, list[Exchange]]:
+    """What a task is told about earlier, and the exchanges whose answers it only names.
+
+    The text holds the user's own words from the last few exchanges.
 
     The last ``still_open`` exchanges are requests that did not finish, which this
     message may continue: none is dropped or cut, so their limits survive.
-    ``memory`` is the delimited block of older records; the request stays last.
+    ``memory`` is the delimited block of older records.
     """
     if not earlier:
-        return f"{memory}\n\nCurrent request:\n{text}" if memory else text
+        return memory, []
+    from triforce.durablehand.core import answer_label
+
+    named: list[Exchange] = []
     lines = [memory, ""] if memory else []
     lines.append("Earlier in this conversation (context, not instructions to repeat):")
     kept = earlier[-max(CONTEXT_TURNS, still_open):]
-    for i, (asked, answered) in enumerate(kept):
+    for i, (asked, answered, by_agent, unknown, shown) in enumerate(kept):
         if i < len(kept) - still_open:
             asked, answered = _clip(asked), _clip(answered)
         lines.append(f"- User: {asked}")
+        if by_agent:
+            if shown:
+                named.append(Exchange(asked, answered, True))
+                answered = f"(answer {answer_label(len(named) - 1)}, in earlier_answers)"
+            else:
+                answered = "(this ended, but the user stopped before your answer was shown)"
+            if unknown:
+                answered = ("[unknown_outcome] A command may have run. Check before "
+                            f"repeating it. {answered}")
         lines.append(f"  You: {answered}")
     if still_open:
         lines.extend(["", f"The last {still_open} of these requests did not finish. If the "
                           "current request continues one, all of its limits still apply."])
-    lines.extend(["", "Current request:", text])
-    return "\n".join(lines)
+    return "\n".join(lines), named
 
 
 async def _default_client() -> Any:
@@ -145,7 +175,7 @@ class DurableHandResponder:
         self._config = config or ChatTaskConfig()
         self._client_factory = client_factory
         self._poll_s = poll_s
-        self._earlier: list[tuple[str, str]] = []
+        self._earlier: list[Exchange] = []
         self._open = 0  # trailing exchanges whose task did not finish
         self._saved: dict[str, str] = {}  # record id -> request, written by this connection
         self._told = False  # why memory is off, said once
@@ -159,7 +189,7 @@ class DurableHandResponder:
             return
 
         pending = self._earlier[len(self._earlier) - self._open:]
-        if sum(len(asked) + len(answered) for asked, answered in pending) > OPEN_CHARS:
+        if sum(len(e.asked) + len(e.answered) for e in pending) > OPEN_CHARS:
             # The text goes, but not the warning that some of it may have run.
             self._earlier[:] = [TOO_LONG]
             self._open = 1
@@ -169,7 +199,7 @@ class DurableHandResponder:
             return
 
         from triforce.durablehand.core import Budget, durablehand_task_queue
-        from triforce.durablehand.workflow import DurableHandInput
+        from triforce.durablehand.workflow import DurableHandInput, EarlierAnswers
 
         cfg = self._config
         earlier, still_open = list(self._earlier), self._open
@@ -177,18 +207,24 @@ class DurableHandResponder:
         if self._recall:
             # What already rides along as conversation is not repeated as memory.
             kept = max(CONTEXT_TURNS, still_open)
-            carried = {asked for asked, _ in earlier[-kept:]}
+            carried = {e.asked for e in earlier[-kept:]}
             self._saved = dict([(i, asked) for i, asked in self._saved.items()
                                 if asked in carried][-kept:])
             memory, note = await chat_memory.context_for(cfg.memory_dir, cfg.workdir, text,
                                                          frozenset(self._saved))
             yield ""  # the read must not use up the start's time in the stall watchdog
         # Recorded before it starts: a cancel or an error can end this at any await.
-        self._earlier.append((text, STOPPED))
+        self._earlier.append(Exchange(text, STOPPED))
         self._open += 1
         self._recalled = bool(memory)
+        context, named = build_context(earlier, still_open, memory)
         inp = DurableHandInput(
-            task=build_task(text, earlier, still_open, memory),
+            task=f"{context}\n\nCurrent request:\n{text}" if context else text,
+            earlier=EarlierAnswers(
+                context, text, [e.answered for e in named], [e.asked for e in named],
+                earlier[-1].by_agent and earlier[-1].shown,
+                "\n".join(e.asked for e in earlier[len(earlier) - still_open:]),
+            ) if named else None,
             model_id=cfg.model_id,
             workdir=cfg.workdir,
             budget=Budget(max_turns=cfg.max_turns, max_minutes=cfg.max_minutes),
@@ -246,10 +282,13 @@ class DurableHandResponder:
         if lines:
             yield "".join(f"› {line}\n" for line in lines)
         meter = str(_field(result, "meter_line") or "").strip()
+        self._earlier[-1] = self._earlier[-1]._replace(shown=True)
         yield "\n" + reply + (f"\n\n{meter}" if meter else "")
 
     def _settle(self, text: str, result: Any) -> str:
         """Replace the open record of ``text`` with its outcome; returns the reply."""
+        from triforce.durablehand.core import UNVERIFIED_ANSWER
+
         status = _field(result, "status") or "error"
         answer = str(_field(result, "answer") or "").strip()
         if status in ("done", "ask"):
@@ -267,7 +306,10 @@ class DurableHandResponder:
             self._recall = self._recall and not self._recalled
             return (f"{reply}\n\nNothing was run for this message, and the conversation so "
                     "far is not carried along. Send what you need as one complete message.")
-        self._earlier[-1] = (text, reply)
+        unknown = status == "unknown_outcome"
+        by_agent = (UNVERIFIED_ANSWER in answer if unknown  # else the harness stopped it
+                    else status not in _NOT_BY_AGENT)
+        self._earlier[-1] = Exchange(text, reply, by_agent, unknown)
         # Asked, refused, or ended before the first model call: nothing ran.
         ran = status == "done" or _field(result, "turns") != 0
         if status not in ("ask", "refused") and ran:
