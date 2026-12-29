@@ -425,8 +425,42 @@ Limits:
   and the command gate show commands.
 - Near the context limit the request that counts tokens carries new text, also an
   answer, as a user message. It has no tools and its reply is discarded.
-- Text with backticks inside `echo "..."` is run by the shell. The tool result asks
-  for a heredoc with a quoted end marker, which lowers this but does not stop it.
+- Text with backticks inside `echo "..."` is run by the shell. Section 20 gives the
+  agent a tool that saves text without one.
 - An instruction in a file read in the same task is out of scope.
 - The sandbox limits all of this to the container, the writable working folder, and
   the network if `DURABLEHAND_SANDBOX_NETWORK` turns it on.
+
+## 20. Writing files (issue #27)
+
+The agent wrote files with `echo "..."` or an unquoted heredoc, so the shell changed the
+text ("$2,500" was saved as ",500") and ran commands that the text only mentioned.
+
+- `write_file` (`path`, `content`, optional `append`) saves text as it is.
+  `dh_write_file` sends it to `docker exec` on stdin and the path as an argument, so no
+  shell parses either. The container resolves the path, so the tool reaches what a
+  command reaches: the container and the mounted working folder.
+- The file is touched only after all of the text has arrived. A client that dies halfway
+  leaves it as it was. The final copy is not atomic: a full disk can leave part of it.
+  That counts as an unknown outcome, so no `append` follows before an inspection.
+- `write_file` calls in a reply that was cut at its length limit are refused. `append` is
+  for long files.
+- A path is refused, never corrected: a trimmed name could be another file.
+- After a timeout, of a command too, no further one runs until the removal of the
+  container is confirmed. Before, only an unknown outcome did that.
+- It has the same limits as a command: the boundary and working directory checks, one
+  attempt, a timeout that removes the container, and the wait behind an unknown outcome.
+- It is offered only in the sandbox. On the host every write needs an approval, which is
+  bound to a command.
+- It is behind `workflow.patched`, so a task that an older worker began keeps its prompt
+  and tools. Restart all workers together: an older one does not have the activity, and
+  the task then reports an unknown outcome.
+
+Limits:
+
+- The agent can still use `echo`, for example inside a longer command.
+- A hard link in the working folder shares its content with a file elsewhere on the host.
+  Writing to it changes both, from `shell` too.
+- A task that is cancelled while its container starts can still finish that first write
+  or command.
+- On Windows a name with `:`, `*` or `?` is stored under a substitute character.
