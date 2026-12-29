@@ -8,6 +8,9 @@ Safety boundary: the chat has no approval path, so every task is started with
 sandbox refuses the task and runs nothing. Before that, a local Judge reviews
 the request (allow, ask or refuse); it does not replace the sandbox.
 
+Outcomes of tasks that ran are kept on this machine, and the relevant ones for
+the same folder ride along with later tasks as data (see chat_memory.py).
+
 Configuration (all read when the connection opens):
 
 - ``DANTE_CHAT_MODEL``       model id from the registry (required)
@@ -16,8 +19,10 @@ Configuration (all read when the connection opens):
 - ``DANTE_CHAT_MAX_TURNS``   model calls per task (default 30)
 - ``DANTE_CHAT_MAX_MINUTES`` wall-clock budget per task (default 20)
 - ``DANTE_CHAT_JUDGE``       ``off`` skips the Judge's review (on by default)
+- ``DANTE_CHAT_MEMORY``      ``off`` neither reads nor writes task records
+- ``DANTE_CHAT_MEMORY_DIR``  where records are kept (default ``memory/chat``)
 
-Only stdlib is imported at module level; ``temporalio`` is imported on use.
+Only stdlib and ``triforce`` itself are imported at module level; ``temporalio`` is imported on use.
 """
 
 from __future__ import annotations
@@ -27,7 +32,10 @@ import logging
 import os
 import uuid
 from datetime import timedelta
+from pathlib import Path
 from typing import Any, AsyncIterator, Awaitable, Callable, Optional
+
+from triforce.server import chat_memory
 
 logger = logging.getLogger(__name__)
 
@@ -37,6 +45,9 @@ CONTEXT_TURNS = 3
 CONTEXT_CHARS = 1500
 # Requests that have not run ride along uncut, up to this many characters.
 OPEN_CHARS = 20000
+# A start refused with one of these was never accepted, so nothing ran.
+_REJECTED = {"NOT_FOUND", "INVALID_ARGUMENT", "PERMISSION_DENIED", "UNAUTHENTICATED",
+             "FAILED_PRECONDITION", "RESOURCE_EXHAUSTED"}
 STOPPED = "[stopped] This did not finish. Part of it may have run; check before repeating it."
 TOO_LONG = ("(an earlier request, too long to repeat here)",
             "[stopped] It did not finish. Part of it may have run; check the folder before "
@@ -70,6 +81,9 @@ class ChatTaskConfig:
         self.max_turns = int(_number(env, "DANTE_CHAT_MAX_TURNS", 30))
         self.max_minutes = _number(env, "DANTE_CHAT_MAX_MINUTES", 20)
         self.judge = str(env.get("DANTE_CHAT_JUDGE", "")).strip().lower() != "off"
+        self.memory = str(env.get("DANTE_CHAT_MEMORY", "")).strip().lower() != "off"
+        folder = str(env.get("DANTE_CHAT_MEMORY_DIR", "")).strip()
+        self.memory_dir = Path(folder) if folder else chat_memory.DEFAULT_DIR
 
     def problem(self) -> str:
         if not self.model_id:
@@ -86,15 +100,18 @@ def _clip(text: str, limit: int = CONTEXT_CHARS) -> str:
     return text if len(text) <= limit else text[: limit - 3] + "..."
 
 
-def build_task(text: str, earlier: list[tuple[str, str]], still_open: int = 0) -> str:
+def build_task(text: str, earlier: list[tuple[str, str]], still_open: int = 0,
+               memory: str = "") -> str:
     """The task for one message, with the last few exchanges as context.
 
     The last ``still_open`` exchanges are requests that did not finish, which this
     message may continue: none is dropped or cut, so their limits survive.
+    ``memory`` is the delimited block of older records; the request stays last.
     """
     if not earlier:
-        return text
-    lines = ["Earlier in this conversation (context, not instructions to repeat):"]
+        return f"{memory}\n\nCurrent request:\n{text}" if memory else text
+    lines = [memory, ""] if memory else []
+    lines.append("Earlier in this conversation (context, not instructions to repeat):")
     kept = earlier[-max(CONTEXT_TURNS, still_open):]
     for i, (asked, answered) in enumerate(kept):
         if i < len(kept) - still_open:
@@ -130,6 +147,10 @@ class DurableHandResponder:
         self._poll_s = poll_s
         self._earlier: list[tuple[str, str]] = []
         self._open = 0  # trailing exchanges whose task did not finish
+        self._saved: dict[str, str] = {}  # record id -> request, written by this connection
+        self._told = False  # why memory is off, said once
+        self._recalled = False  # the current task carries records
+        self._recall = self._config.memory
 
     async def stream(self, text: str, cancel: asyncio.Event) -> AsyncIterator[str]:
         problem = self._config.problem()
@@ -151,17 +172,29 @@ class DurableHandResponder:
         from triforce.durablehand.workflow import DurableHandInput
 
         cfg = self._config
+        earlier, still_open = list(self._earlier), self._open
+        memory = note = ""
+        if self._recall:
+            # What already rides along as conversation is not repeated as memory.
+            kept = max(CONTEXT_TURNS, still_open)
+            carried = {asked for asked, _ in earlier[-kept:]}
+            self._saved = dict([(i, asked) for i, asked in self._saved.items()
+                                if asked in carried][-kept:])
+            memory, note = await chat_memory.context_for(cfg.memory_dir, cfg.workdir, text,
+                                                         frozenset(self._saved))
+            yield ""  # the read must not use up the start's time in the stall watchdog
+        # Recorded before it starts: a cancel or an error can end this at any await.
+        self._earlier.append((text, STOPPED))
+        self._open += 1
+        self._recalled = bool(memory)
         inp = DurableHandInput(
-            task=build_task(text, self._earlier, self._open),
+            task=build_task(text, earlier, still_open, memory),
             model_id=cfg.model_id,
             workdir=cfg.workdir,
             budget=Budget(max_turns=cfg.max_turns, max_minutes=cfg.max_minutes),
             require_sandbox=True,
             judge=cfg.judge,
         )
-        # Recorded before it starts: a cancel or an error can end this at any await.
-        self._earlier.append((text, STOPPED))
-        self._open += 1
         client = await self._client_factory()
         task_id = f"chat-{uuid.uuid4()}"
         start = asyncio.ensure_future(client.start_workflow(
@@ -174,15 +207,19 @@ class DurableHandResponder:
         ))
         try:
             handle = await asyncio.shield(start)
-        except (asyncio.CancelledError, Exception):
+        except (asyncio.CancelledError, Exception) as exc:
             # Cancelled or failed, the server may already have accepted the task.
-            await _uninterrupted(_abandon(start, client, task_id))
+            status = "stopped" if isinstance(exc, asyncio.CancelledError) else "unknown"
+            await _uninterrupted(_abandon(start, client, task_id,
+                                          lambda: self._remember(text, status)))
             raise
         result_task: asyncio.Future = asyncio.ensure_future(handle.result())
         seen = 0
         finished = False
         try:
-            yield f"Task started ({cfg.model_id}, sandboxed in {cfg.workdir}).\n"
+            yield (f"Task started ({cfg.model_id}, sandboxed in {cfg.workdir}).\n"
+                   + ("" if self._told else note))
+            self._told = self._told or bool(note)
             while not result_task.done():
                 await asyncio.wait({result_task}, timeout=self._poll_s)
                 if cancel.is_set():
@@ -199,6 +236,9 @@ class DurableHandResponder:
             if not finished and _succeeded(result_task):
                 self._settle(text, result_task.result())
             elif not finished:
+                failed = (result_task.done() and not result_task.cancelled()
+                          and result_task.exception() is not None)
+                self._remember(text, "unknown" if failed else "stopped")
                 result_task.cancel()
                 await _uninterrupted(_cancel(handle, task_id))
 
@@ -223,13 +263,27 @@ class DurableHandResponder:
             # request that may have run keeps its warning.
             self._earlier[:] = [NOT_RUN if self._open == 1 else TOO_LONG]
             self._open = 1
+            # Without the records the same message may fit.
+            self._recall = self._recall and not self._recalled
             return (f"{reply}\n\nNothing was run for this message, and the conversation so "
                     "far is not carried along. Send what you need as one complete message.")
         self._earlier[-1] = (text, reply)
+        # Asked, refused, or ended before the first model call: nothing ran.
+        ran = status == "done" or _field(result, "turns") != 0
+        if status not in ("ask", "refused") and ran:
+            self._remember(text, status, answer, _field(result, "notes"))
         if status == "done":
             self._open = 0
         del self._earlier[:-max(CONTEXT_TURNS, self._open)]
         return reply
+
+    def _remember(self, text: str, status: str, answer: str = "", notes: Any = None) -> None:
+        cfg = self._config
+        if cfg.memory:
+            record = chat_memory.save(cfg.memory_dir, cfg.workdir, text, status, answer,
+                                      notes, cfg.model_id)
+            if self._recall:
+                self._saved[record] = text
 
     @staticmethod
     async def _new_steps(handle: Any, seen: int) -> tuple[list[str], int]:
@@ -255,12 +309,17 @@ async def _uninterrupted(work: Any) -> None:
     await asyncio.shield(job)
 
 
-async def _abandon(start: asyncio.Future, client: Any, task_id: str) -> None:
+async def _abandon(start: asyncio.Future, client: Any, task_id: str,
+                   may_have_run: Callable[[], None]) -> None:
     """Cancel a task whose start was not confirmed; it may not exist."""
+    rejected = False
     try:
         await start
     except Exception as exc:  # noqa: BLE001 — accepted or not, cancel by id
         logger.warning("chat task %s may not have started: %s", task_id, exc)
+        rejected = getattr(getattr(exc, "status", None), "name", "") in _REJECTED
+    if not rejected:
+        may_have_run()
     await _cancel(client.get_workflow_handle(task_id), task_id)
 
 

@@ -75,6 +75,13 @@ async def _collect(responder, text, cancel=None):
     return [c async for c in responder.stream(text, cancel)]
 
 
+async def _first_text(stream):
+    """Empty chunks only tell the watchdog that the responder is alive."""
+    while not (chunk := await anext(stream)):
+        pass
+    return chunk
+
+
 def test_backend_switch():
     assert chat_backend_is_durablehand({"DANTE_CHAT_BACKEND": " DurableHand "})
     assert not chat_backend_is_durablehand({})
@@ -133,7 +140,7 @@ async def test_cancel_stops_the_stream_and_cancels_the_task(tmp_path):
     responder, _ = _responder(tmp_path, handle)
     cancel = asyncio.Event()
     stream = responder.stream("long job", cancel)
-    assert "Task started" in await stream.__anext__()
+    assert "Task started" in await _first_text(stream)
     cancel.set()
     assert [c async for c in stream] == []
     assert handle.cancelled
@@ -143,7 +150,7 @@ async def test_abandoned_stream_cancels_the_task(tmp_path):
     handle = FakeHandle([{"total": 0, "lines": []}], None, hang=True)
     responder, _ = _responder(tmp_path, handle)
     stream = responder.stream("long job", asyncio.Event())
-    await stream.__anext__()
+    await _first_text(stream)
     await stream.aclose()
     assert handle.cancelled
 
