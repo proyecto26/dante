@@ -21,12 +21,15 @@ class ProviderResponse:
     raw: dict = field(default_factory=dict)
     provider: str = ""
     model_id: str = ""
+    #: Token usage when the provider reports it:
+    #: ``{"input": int, "output": int, "cached": int}``. Empty when unknown.
+    usage: dict = field(default_factory=dict)
 
 
 class Provider(ABC):
     """Base class for all router providers."""
 
-    #: Stable identifier used by the registry (e.g. ``"gemini"``, ``"ollama"``).
+    #: Stable identifier used by the registry (e.g. ``"gemini"``, ``"lmstudio"``).
     name: str = ""
 
     @abstractmethod
@@ -49,6 +52,10 @@ class Provider(ABC):
     @abstractmethod
     def health(self, timeout_ms: int = 200) -> bool:
         """Lightweight probe — return True if the provider is responsive."""
+
+    def has_model(self, model_base_id: str) -> bool:
+        """Whether the provider can serve this model, as far as it knows."""
+        return True
 
     def capabilities(self) -> set[str]:
         """Optional capability hints (rarely used; models declare their own)."""

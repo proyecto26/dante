@@ -25,6 +25,7 @@ from typing import AsyncIterator, Dict, Optional, Tuple
 
 from triforce.server import protocol
 from triforce.server.executor import build_responder
+from triforce.server.model_command import is_model_command, model_command
 
 logger = logging.getLogger(__name__)
 
@@ -79,6 +80,10 @@ def _stall_timeout_s() -> float:
         return 120.0
 
 
+async def _model_reply(text: str, simulated: bool) -> AsyncIterator[str]:
+    yield await asyncio.to_thread(model_command, text, simulated=simulated)
+
+
 class Connection:
     """One WebSocket connection: hello handshake, snapshots, chat exchanges.
 
@@ -87,7 +92,7 @@ class Connection:
     single send lock; ``agent.state`` is pushed only on change.
     """
 
-    def __init__(self, ws: "WebSocket") -> None:
+    def __init__(self, ws: "WebSocket", responder: object, simulated: bool) -> None:
         self._ws = ws
         self._send_lock = asyncio.Lock()
         self._closed = False
@@ -100,7 +105,7 @@ class Connection:
         # other) and the real Executor's ADK session must never see
         # overlapping invocations. Later chat.sends queue behind this lock.
         self._exchange_lock = asyncio.Lock()
-        self._responder, self._simulated = build_responder()
+        self._responder, self._simulated = responder, simulated
 
     # -- socket plumbing ---------------------------------------------------
 
@@ -234,7 +239,10 @@ class Connection:
         leaving the exchange pending forever. Returns False when the
         exchange was terminated by an error frame.
         """
-        stream = self._responder.stream(text, cancel)
+        if is_model_command(text):
+            stream = _model_reply(text, self._simulated)
+        else:
+            stream = self._responder.stream(text, cancel)
         cancel_waiter: asyncio.Future = asyncio.ensure_future(cancel.wait())
         try:
             first = True
@@ -242,6 +250,8 @@ class Connection:
                 chunk = await self._next_chunk(stream, cancel_waiter)
                 if chunk is None:
                     break
+                if not chunk:
+                    continue  # keep-alive from a long-running responder
                 if first:
                     await self._set_agent_state("speaking")
                     first = False
@@ -319,7 +329,18 @@ def create_app() -> "FastAPI":
 
     @fastapi_app.websocket("/ws")
     async def ws_endpoint(ws: WebSocket) -> None:
-        await Connection(ws).run()
+        from triforce.server.origins import origin_allowed
+
+        origin = ws.headers.get("origin")
+        if not origin_allowed(origin):
+            # Closing before accept answers the handshake with HTTP 403.
+            logger.warning("refused WebSocket from origin %r", origin)
+            await ws.close(code=1008)
+            return
+        # The first one imports ADK and may ask LM Studio, which would stop the
+        # replies of every open connection.
+        responder, simulated = await asyncio.to_thread(build_responder)
+        await Connection(ws, responder, simulated).run()
 
     return fastapi_app
 

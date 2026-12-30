@@ -11,7 +11,7 @@ Pass implementation status (July 2026):
   and reports SSGMGuard conflicts.
 - `compress_old_episodes()` — IMPLEMENTED. Groups 30+ day old journal weeks
   and compresses them into `Learning` OKF docs via the LLM router
-  (`consolidation` policy). Falls back to a deferred stub result when no LLM
+  (`consolidation` in `agents.yaml`). Falls back to a deferred stub result when no LLM
   is reachable — graceful degradation, never crashes.
 - `consolidate_journal_tier()` — IMPLEMENTED. TiMem-style weekly tier:
   writes `journal/YYYY-Www-summary.md` per completed ISO week via the same
@@ -59,7 +59,7 @@ def _is_availability_error(exc: Exception) -> bool:
 
     Availability: no routing candidate, local-only refusal, unhealthy
     provider, and network/timeout errors from the provider call. Everything
-    else (policy schema errors, router/provider API drift, TypeError/KeyError
+    else (agent table errors, router/provider API drift, TypeError/KeyError
     style bugs) is NOT availability and must be logged loudly.
     """
     from triforce.llm.errors import (
@@ -79,11 +79,21 @@ def _is_availability_error(exc: Exception) -> bool:
     return isinstance(exc, httpx.HTTPError)
 
 
+class DoesNotFit(Exception):
+    """This prompt and its reply need more context than the model is loaded with."""
+
+
+def _refused_for_its_length(exc: Exception) -> bool:
+    from triforce.llm.providers.lmstudio import refused_size
+
+    response = getattr(exc, "response", None)
+    return response is not None and refused_size(response.text) is not None
+
+
 def _llm_summarize(prompt: str) -> str | None:
     """Run one summarization prompt through the LLM router.
 
-    Routes with the ``consolidation`` policy (cheap local model preferred,
-    cloud fallback allowed), resolves the decided provider from the provider
+    Uses the ``consolidation`` model from ``agents.yaml``, resolves the decided provider from the provider
     registry, and runs a single completion.
 
     Returns the completion text, or ``None`` on ANY failure — callers treat
@@ -92,6 +102,9 @@ def _llm_summarize(prompt: str) -> str | None:
     candidate, provider missing/unhealthy, network/timeout) are logged at
     INFO; anything else is a bug or config error and is logged at WARNING
     with a traceback so it can never masquerade as mere unavailability.
+
+    Raises ``DoesNotFit`` when only this prompt is the problem: the caller leaves
+    its week open and goes on with the next one.
 
     NOTE: this is a synchronous, blocking call (up to ``LLM_TIMEOUT_SECONDS``)
     — async callers must offload it via ``asyncio.to_thread`` so the worker
@@ -110,7 +123,7 @@ def _llm_summarize(prompt: str) -> str | None:
             RouteRequest(
                 agent="consolidation",
                 task_type="summarization",
-                requires_tools=False,
+                privacy_class="local-only",  # whole journal entries
             )
         )
         provider = get_provider(decision.provider_name)
@@ -124,9 +137,16 @@ def _llm_summarize(prompt: str) -> str | None:
             [{"role": "user", "content": prompt}],
             params={"temperature": 0.2, "timeout_seconds": LLM_TIMEOUT_SECONDS},
         )
+        # The caller marks the week as done, so half a summary would stay for good.
+        if response.raw.get("finish_reason") == "length":
+            raise DoesNotFit(decision.model.id)
         text = (response.text or "").strip()
         return text or None
+    except DoesNotFit:
+        raise
     except Exception as exc:
+        if _refused_for_its_length(exc):
+            raise DoesNotFit(decision.model.id) from exc
         if _is_availability_error(exc):
             logger.info("_llm_summarize: LLM unavailable (%s)", exc)
         else:
@@ -403,9 +423,15 @@ class ConsolidationWorker:
             if compressible:
                 # Blocking LLM call — offload so the worker event loop (and
                 # Temporal heartbeating) keeps running.
-                summary = await asyncio.to_thread(
-                    _llm_summarize, self._compression_prompt(key, compressible)
-                )
+                try:
+                    summary = await asyncio.to_thread(
+                        _llm_summarize, self._compression_prompt(key, compressible)
+                    )
+                except DoesNotFit as exc:
+                    logger.warning(
+                        "compress_old_episodes: week %s does not fit in the context "
+                        "%s is loaded with; will retry next run", key, exc)
+                    continue
                 if summary is None:
                     llm_unavailable = True
                     break
@@ -465,7 +491,7 @@ class ConsolidationWorker:
             logger.info("compress_old_episodes: deferred — LLM unavailable")
             return {
                 "status": "deferred",
-                "reason": "requires DANTE_ROUTER=on with local compression model",
+                "reason": "no model answered (or DANTE_ROUTER=off), so nothing was compressed",
                 "weeks_compressed": 0,
                 "entries_compressed": 0,
                 # High-load-only weeks processed before the LLM became
@@ -593,9 +619,15 @@ class ConsolidationWorker:
         for key in sorted(pending):
             # Blocking LLM call — offload so the worker event loop (and
             # Temporal heartbeating) keeps running.
-            summary = await asyncio.to_thread(
-                _llm_summarize, self._weekly_summary_prompt(key, pending[key])
-            )
+            try:
+                summary = await asyncio.to_thread(
+                    _llm_summarize, self._weekly_summary_prompt(key, pending[key])
+                )
+            except DoesNotFit as exc:
+                logger.warning(
+                    "consolidate_journal_tier: week %s does not fit in the context "
+                    "%s is loaded with; will retry next run", key, exc)
+                continue
             if summary is None:
                 llm_unavailable = True
                 break
@@ -607,7 +639,7 @@ class ConsolidationWorker:
             logger.info("consolidate_journal_tier: deferred — LLM unavailable")
             return {
                 "status": "deferred",
-                "reason": "requires DANTE_ROUTER=on with local summarization model",
+                "reason": "no model answered (or DANTE_ROUTER=off), so nothing was summarised",
                 "weeks_summarised": 0,
             }
 

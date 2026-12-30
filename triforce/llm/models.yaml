@@ -1,12 +1,12 @@
 # DANTE LLM Registry
 #
-# Declarative model catalog. The router scores candidates from this list when
-# selecting a model for each call. To add a model: append an entry and
-# (optionally) declare an adapter that targets it in adapters/manifest.yaml.
+# Declarative model catalog. agents.yaml names the model each agent uses from
+# this list. To add a model: append an entry and (optionally) declare an adapter
+# that targets it in adapters/manifest.yaml.
 #
 # Fields:
-#   id              — internal identifier; agent policies refer to models by id
-#   provider        — must match a registered provider name (gemini, ollama)
+#   id              — internal identifier; agents.yaml refers to models by id
+#   provider        — must match a registered provider name (gemini, lmstudio)
 #   base_id         — provider-specific model identifier
 #   capabilities    — list of capability tags (reasoning, tools, vision, ...)
 #   context_window  — max input tokens the model accepts
@@ -57,22 +57,35 @@ models:
     supports_vision: true
     tags: [tier:cloud, family:gemini, role:cheap]
 
-  # --- Specialized local (Nemotron via Ollama) ---
-  - id: nemotron-nano-9b
-    provider: ollama
-    base_id: nemotron:nano-9b-v2
-    capabilities: [reasoning, tools, function_calling]
+  # --- Local via LM Studio (OpenAI-compatible, http://127.0.0.1:1234/v1) ---
+  # base_id = the identifier printed by `lms ls`. Sized for a 32 GB GPU.
+  - id: lms-gpt-oss-20b
+    provider: lmstudio
+    base_id: openai/gpt-oss-20b
+    capabilities: [reasoning, tools, function_calling, low_latency, low_cost]
     context_window: 128_000
-    p95_latency_ms: 600
+    p95_latency_ms: 400
     cost_per_1k_tokens_usd: 0.0
     is_local: true
     supports_tools: true
     supports_vision: false
-    tags: [tier:local, family:nemotron, role:fast]
+    tags: [tier:local, family:gpt-oss, role:fast, structured_output]
 
-  - id: nemotron-super-49b
-    provider: ollama
-    base_id: nemotron:super-49b-v2
+  - id: lms-glm-4.7-flash
+    provider: lmstudio
+    base_id: zai-org/glm-4.7-flash
+    capabilities: [reasoning, tools, function_calling, low_latency, low_cost]
+    context_window: 128_000
+    p95_latency_ms: 500
+    cost_per_1k_tokens_usd: 0.0
+    is_local: true
+    supports_tools: true
+    supports_vision: false
+    tags: [tier:local, family:glm, role:fast, structured_output]
+
+  - id: lms-qwen3.8-27b
+    provider: lmstudio
+    base_id: qwen/qwen3.8-27b
     capabilities: [reasoning, tools, function_calling, long_context]
     context_window: 128_000
     p95_latency_ms: 1_200
@@ -80,53 +93,54 @@ models:
     is_local: true
     supports_tools: true
     supports_vision: false
+    tags: [tier:local, family:qwen, role:balanced, role:judge, structured_output]
+
+  - id: lms-gemma-4-26b-a4b-qat
+    provider: lmstudio
+    base_id: google/gemma-4-26b-a4b-qat
+    capabilities: [reasoning, tools, function_calling, vision]
+    context_window: 128_000
+    p95_latency_ms: 700
+    cost_per_1k_tokens_usd: 0.0
+    is_local: true
+    supports_tools: true
+    supports_vision: true
+    tags: [tier:local, family:gemma, role:vision, structured_output]
+
+  - id: lms-nemotron-3-nano-4b
+    provider: lmstudio
+    base_id: nvidia/nemotron-3-nano-4b
+    capabilities: [tools, function_calling, low_latency, low_cost]
+    context_window: 128_000
+    p95_latency_ms: 150
+    cost_per_1k_tokens_usd: 0.0
+    is_local: true
+    supports_tools: true
+    supports_vision: false
+    tags: [tier:edge, family:nemotron, role:router, structured_output]
+
+  - id: lms-nemotron-3.5-super-vl
+    provider: lmstudio
+    base_id: nvidia/nemotron-3.5-super-vl
+    capabilities: [reasoning, tools, function_calling, long_context, vision]
+    context_window: 256_000
+    p95_latency_ms: 4_000
+    cost_per_1k_tokens_usd: 0.0
+    is_local: true
+    supports_tools: true
+    supports_vision: true
     tags: [tier:local, family:nemotron, role:deep]
 
-  # --- Edge / on-device (Gemma 4 via Ollama) ---
-  - id: gemma-4-1b
-    provider: ollama
-    base_id: gemma4:1b
-    capabilities: [low_latency, low_cost]
-    context_window: 32_000
-    p95_latency_ms: 80
-    cost_per_1k_tokens_usd: 0.0
-    is_local: true
-    supports_tools: false
-    supports_vision: false
-    tags: [tier:edge, family:gemma, role:tiny]
-
-  - id: gemma-4-4b
-    provider: ollama
-    base_id: gemma4:4b
-    capabilities: [reasoning, tools, function_calling, low_latency, low_cost]
-    context_window: 128_000
-    p95_latency_ms: 200
-    cost_per_1k_tokens_usd: 0.0
-    is_local: true
-    supports_tools: true
-    supports_vision: false
-    tags: [tier:edge, family:gemma, role:fast]
-
-  - id: gemma-4-12b
-    provider: ollama
-    base_id: gemma4:12b
+  # Open-weight Qwen4 35B-A3B (MoE, 3B active). Local copy is Q8_0 (60.9 GB):
+  # larger than 32 GB VRAM, so LM Studio offloads part of it to system RAM.
+  - id: lms-qwen4-35b-a3b
+    provider: lmstudio
+    base_id: qwen/qwen4-35b-a3b
     capabilities: [reasoning, tools, function_calling, long_context]
-    context_window: 128_000
-    p95_latency_ms: 500
-    cost_per_1k_tokens_usd: 0.0
-    is_local: true
-    supports_tools: true
-    supports_vision: false
-    tags: [tier:edge, family:gemma, role:balanced]
-
-  - id: gemma-4-27b
-    provider: ollama
-    base_id: gemma4:27b
-    capabilities: [reasoning, tools, function_calling, long_context]
-    context_window: 128_000
+    context_window: 256_000
     p95_latency_ms: 900
     cost_per_1k_tokens_usd: 0.0
     is_local: true
     supports_tools: true
     supports_vision: false
-    tags: [tier:edge, family:gemma, role:deep]
+    tags: [tier:local, family:qwen, role:fast, role:balanced, structured_output]

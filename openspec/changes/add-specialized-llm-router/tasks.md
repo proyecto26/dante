@@ -52,7 +52,7 @@
 
 ## 8. Backward Compatibility Escape Hatch
 
-- [x] 8.1 `DANTE_ROUTER=off` (default) → `Config.model_for()` returns the supplied fallback unchanged → byte-identical to pre-router
+- [x] 8.1 `DANTE_ROUTER=off` (the default until issue #16) → `Config.model_for()` returns the supplied fallback unchanged → byte-identical to pre-router
 - [x] 8.2 Forced per-agent overrides via legacy env vars work because they ARE the `fallback` parameter to `model_for()` when router is off
 - [x] 8.3 Verified: with `DANTE_ROUTER=off`, agents resolve to `gemini-2.0-flash`, `gemini-2.0-pro-exp`, `gemini-1.5-pro` (legacy defaults); with `DANTE_ROUTER=on` they resolve to `gemma4:4b`, `nemotron:super-49b-v2`, `gemma4:12b` (router picks)
 

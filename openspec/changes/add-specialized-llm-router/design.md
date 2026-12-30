@@ -1,5 +1,10 @@
 # Design — Specialized LLM Router
 
+> **Changed by issue #8.** The per-agent policies and the scoring described below
+> were removed. `triforce/llm/agents.yaml` now names one model and an optional
+> fallback per agent. The registry, the decision log and the `local-only` rule
+> stay as described.
+
 ## Context
 
 DANTE today picks LLMs in exactly one place: `triforce/config.py`, hardcoding one Gemini model per Trinity role. This is fine for an MVP but it precludes three things the recent work points toward:
@@ -114,6 +119,74 @@ The Judge filter on user-visible decisions stays on Gemini Pro by default — th
 - **Q1:** Should the router itself be an ADK Skill so the Judge can override its decisions in real time? *Initial answer: no.* Routing must be deterministic and fast (<1 ms). Letting an LLM influence it re-introduces the same coupling we're trying to break.
 - **Q2:** Should the router cache decisions per `(request_signature, hour)` to amortize health-check cost? *Yes, but add only after measuring.* Don't preempt with a TTL cache before we see the latency profile.
 - **Q3:** Should Temporal workflows pay the cost of recording the model id even when `DANTE_ROUTER=off`? *Yes — it's two strings of metadata; the future-proofing is worth it.*
+
+## ADK agents and the LM Studio context (issue #12)
+
+LM Studio answers 200 to a conversation longer than the loaded context and drops
+its middle. Measured at 4096 tokens with `gpt-oss-20b`, `qwen3.8-27b` and
+`nemotron-3-nano-4b`: of a chat of about 7,000 tokens the model read 40 to 92. A
+single user message that does not fit returns 400, so consolidation is covered.
+
+`adk_model` gives `LiteLlm` its own client (`triforce/llm/adk_lmstudio.py`), which
+sees every call of every agent. It ends the turn with `ContextFullError` when:
+
+1. the next prompt plus room for a reply does not fit. Near the limit the server
+   counts the new text in a one-token request;
+2. the answer's prompt count shows that part was dropped, or the reply stopped
+   because the window filled up. ADK runs tool calls only once the answer is
+   complete, so none of them runs. Streamed text may already be on screen.
+
+- The arithmetic is DurableHand's (`triforce/durablehand/core.py`). An earlier
+  prompt is recognised by its text, so chats that share a model do not mix. Among
+  chats that start with the same words, the closest system message decides.
+- A lower count alone is not a cut. Nemotron's template leaves out earlier
+  reasoning once the user writes again (908 tokens, then 326). After a new
+  user message the count is compared with the prompt sent for the previous one,
+  which had none of the reasoning that can go. Check 1 still counts it in full,
+  so a chat can stop a little early. The same happens near the limit
+  after the state in the system message shrinks, as for DurableHand's notes.
+- When the server reports no size only check 2 applies. It can miss a cut, most
+  easily when another chat has the same first words and the same state.
+- Without a remembered prompt (after a switch with `/model`, or after 256 other
+  prompts) all earlier reasoning counts as text. A chat with a lot of it can then
+  be stopped although its template would leave it out.
+- The history is not trimmed: a chat that filled its context needs a new one.
+- The default address is `127.0.0.1`. On Windows `localhost` tries IPv6 first,
+  which took 2 seconds for each connection.
+
+## Dream cycle and reflective agent (issue #13)
+
+Both ignored `agents.yaml` and stayed on Gemini. Now:
+
+- `DreamWorkflow` asks `resolve_dream_models` for its models once, when a cycle
+  starts. It is an activity, so a replay sees the same answer. A choice saved with
+  `/model` reaches the next cycle, not the one that is running.
+- Gemini still goes through `generate_content`. Any other provider goes through
+  `generate_text`, which sends one system and one user message. LM Studio refuses
+  such a prompt when it does not fit, and cuts only longer conversations.
+- A cycle whose ideas fill the context ends with the ideas so far and
+  `context_full`. If LM Studio stops in the middle, the cycle fails after its
+  retries. It does not move to Gemini halfway.
+- A local answer may take 30 minutes: `qwen3.8-27b` on a busy GPU took about 4.
+  The activity sends heartbeats, so a dead worker is noticed in a minute.
+- A cycle that was running during the upgrade fails when it is replayed. Without
+  that it would stay open, and the schedule skips new cycles while one is open.
+- `reflective_session` has its own `reflective` row.
+- With `DANTE_ROUTER=off` both use `DREAMER_MODEL` and `JUDGE_MODEL`.
+
+## The router is on by default (issue #16)
+
+- With `DANTE_ROUTER` unset every agent uses `agents.yaml`. `off` gives back the
+  `*_MODEL` variables, which are ignored otherwise, also in an existing `.env`.
+- `litellm` stays an optional extra. Without it an ADK agent starts on its fallback
+  and says so once, whether or not LM Studio is running; one without a fallback does
+  not start. The dream cycle and consolidation call LM Studio without `litellm`.
+- Consolidation now runs without any setting. Before, its two model passes were
+  deferred with the router off. Its prompts are whole journal entries, so it asks for
+  a `local-only` model and its row has no fallback. When LM Studio is down both
+  passes wait for the next night.
+- Agents that ask for LM Studio at the same time wait for one check. The later ones
+  used to read "down" during the first check and went to Gemini.
 
 ## Related Work in the Repo
 

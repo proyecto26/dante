@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import threading
 from pathlib import Path
 from typing import Optional
 
@@ -121,37 +122,18 @@ class Registry:
             if a.base_model_id == model_id and task_type in a.task_tags
         ]
 
-    def candidates(
-        self,
-        is_local_allowed: bool = True,
-        is_cloud_allowed: bool = True,
-        requires_tools: bool = False,
-        requires_vision: bool = False,
-    ) -> list[Model]:
-        """Pre-filter models by hard constraints. Returns ordered by latency."""
-        self.load()
-        out: list[Model] = []
-        for m in self._models.values():
-            if m.is_local and not is_local_allowed:
-                continue
-            if (not m.is_local) and not is_cloud_allowed:
-                continue
-            if requires_tools and not m.supports_tools:
-                continue
-            if requires_vision and not m.supports_vision:
-                continue
-            out.append(m)
-        return sorted(out, key=lambda m: m.p95_latency_ms)
-
 
 # Module-level singleton for cheap access
 _REGISTRY: Optional[Registry] = None
+_REGISTRY_LOCK = threading.Lock()
 
 
 def get_registry() -> Registry:
     """Return the process-wide Registry, lazy-initialized."""
     global _REGISTRY
-    if _REGISTRY is None:
-        _REGISTRY = Registry()
-        _REGISTRY.load()
-    return _REGISTRY
+    with _REGISTRY_LOCK:  # the first use can come from two chats at once
+        if _REGISTRY is None:
+            registry = Registry()
+            registry.load()
+            _REGISTRY = registry
+        return _REGISTRY

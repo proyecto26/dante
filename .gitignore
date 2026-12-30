@@ -1,8 +1,11 @@
 # Runtime outputs only — specs should be committed
 journal/*
 !journal/.gitkeep
+# Choices made with /model
+memory/model_pins.json
 knowledge/*
 !knowledge/.gitkeep
+/memory/chat/
 *.pyc
 __pycache__/
 node_modules/
@@ -18,5 +21,17 @@ run.log
 # Reference projects cloned for study — not part of the codebase
 examples/
 
-.claude/skills
-.agents/skills
+# Skills are restored from skills-lock.json, except the ones this repo is developed with.
+# Claude Code reads .claude/skills and Codex reads .agents/skills. Both hold real copies
+# because Git on Windows often checks symlinks out as text files. Update both with:
+#   npx skills add proyecto26/agent-coop-skills -p -a claude-code codex -s "*" --copy -y
+.claude/skills/*
+!.claude/skills/player-one/
+!.claude/skills/player-two/
+!.claude/skills/github-stacked-prs/
+!.claude/skills/github-writing-templates/
+.agents/skills/*
+!.agents/skills/player-one/
+!.agents/skills/player-two/
+!.agents/skills/github-stacked-prs/
+!.agents/skills/github-writing-templates/
